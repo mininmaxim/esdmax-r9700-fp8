@@ -101,6 +101,30 @@ def _rel_rms(got: torch.Tensor, ref: torch.Tensor) -> float:
     return ((got - ref).pow(2).mean().sqrt() / ref.pow(2).mean().sqrt()).item()
 
 
+def test_python_predicates_match_cpp():
+    """esdmax.py reimplements supports_*() in Python because Dynamo cannot trace a
+    torch op with a bool return. Guard against the two copies drifting apart."""
+    from vllm.model_executor.kernels.linear.scaled_mm import esdmax
+
+    ops = torch.ops.r9700_fp8
+    pairs = [
+        (esdmax._supports_decode, ops.supports_block_scaled_gemm_fp8),
+        (esdmax._supports_prefill, ops.supports_block_scaled_gemm_fp8_prefill),
+        (esdmax._supports_fused_quant, ops.supports_block_scaled_quant_gemm_fp8),
+    ]
+    mismatches = []
+    for M in (0, 1, 8, 16, 17, 32, 33, 64, 96, 128, 248, 2048):
+        for N in (0, 63, 64, 128, 5120, 17408):
+            for K in (0, 64, 96, 128, 3072, 5120, 16384, 16448):
+                for agk, bgn, bgk in ((1, 128, 128), (128, 128, 128), (64, 64, 64)):
+                    for agm in (1, 2):
+                        args = (M, N, K, agm, agk, bgn, bgk)
+                        for py, cpp in pairs:
+                            if bool(py(*args)) != bool(cpp(*args)):
+                                mismatches.append((py.__name__, args))
+    assert not mismatches, f"{len(mismatches)} predicate mismatches, e.g. {mismatches[:5]}"
+
+
 @pytest.mark.parametrize("N,K", SHAPES, ids=lambda v: str(v))
 @pytest.mark.parametrize("M", DECODE_M)
 def test_fused_quant_gemm_matches_reference(M, N, K):
@@ -110,16 +134,14 @@ def test_fused_quant_gemm_matches_reference(M, N, K):
     ref = _reference(a, b, bs)
 
     out = torch.empty(M, N, device="cuda", dtype=torch.bfloat16)
-    fused = ops.block_scaled_quant_gemm_fp8(
-        a, b, bs, out, M, N, K, 1, BLOCK, BLOCK, BLOCK, s0, s1
-    ).float()
+    ops.block_scaled_quant_gemm_fp8(a, b, bs, out, M, N, K, 1, BLOCK, BLOCK, BLOCK, s0, s1)
+    fused = out.float()
 
     quant = QuantFP8(static=False, group_shape=GroupShape(1, BLOCK), use_ue8m0=False)
     q, qs = quant(a)
     out2 = torch.empty(M, N, device="cuda", dtype=torch.bfloat16)
-    split = ops.block_scaled_gemm_fp8(
-        q, b, qs, bs, out2, M, N, K, 1, BLOCK, BLOCK, BLOCK, s0, s1
-    ).float()
+    ops.block_scaled_gemm_fp8(q, b, qs, bs, out2, M, N, K, 1, BLOCK, BLOCK, BLOCK, s0, s1)
+    split = out2.float()
 
     e_fused, e_split = _rel_rms(fused, ref), _rel_rms(split, ref)
     assert e_fused < REL_RMS_CAP, (

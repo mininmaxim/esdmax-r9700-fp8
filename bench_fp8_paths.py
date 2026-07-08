@@ -118,9 +118,11 @@ def run_shape(N: int, K: int, M: int, bw_gbs: float, tol: float):
     results: dict[str, float] = {}
 
     def call_fused(i=0):
-        return ops.block_scaled_quant_gemm_fp8(
+        # Mutates `out` in place, returns None (schema `-> ()`).
+        ops.block_scaled_quant_gemm_fp8(
             a, bufs[i % nb], bs, out, M, N, K, 1, BLOCK, BLOCK, BLOCK, s0, s1
         )
+        return out
 
     def call_quant(i=0):
         return quant(a)
@@ -134,7 +136,9 @@ def run_shape(N: int, K: int, M: int, bw_gbs: float, tol: float):
             if M <= 32
             else ops.block_scaled_gemm_fp8_prefill
         )
-        return gemm(q, bi, qs, bs, o, M, N, K, 1, BLOCK, BLOCK, BLOCK, s0, s1)
+        # Mutates `o` in place, returns None (schema `-> ()`).
+        gemm(q, bi, qs, bs, o, M, N, K, 1, BLOCK, BLOCK, BLOCK, s0, s1)
+        return o
 
     def call_gemm(i=0):
         return _gemm(bufs[i % nb], qa, qas)

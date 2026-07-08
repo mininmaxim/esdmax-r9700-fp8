@@ -151,7 +151,7 @@ bool supports_block_scaled_gemm_fp8(int64_t M, int64_t N, int64_t K,
            (a_group_k % 64) == 0 && (b_group_k % 64) == 0;
 }
 
-torch::Tensor block_scaled_gemm_fp8(torch::Tensor A,
+void block_scaled_gemm_fp8(torch::Tensor A,
                                     torch::Tensor B,
                                     torch::Tensor A_scales,
                                     torch::Tensor B_scales,
@@ -203,7 +203,6 @@ torch::Tensor block_scaled_gemm_fp8(torch::Tensor A,
         A_scales.stride(0), A_scales.stride(1),
         B_scales.stride(0), B_scales.stride(1), stream);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-    return C;
 }
 
 bool supports_block_scaled_gemm_fp8_prefill(int64_t M, int64_t N, int64_t K,
@@ -216,7 +215,7 @@ bool supports_block_scaled_gemm_fp8_prefill(int64_t M, int64_t N, int64_t K,
            (a_group_k % 64) == 0 && (b_group_k % 64) == 0;
 }
 
-torch::Tensor block_scaled_gemm_fp8_prefill(torch::Tensor A,
+void block_scaled_gemm_fp8_prefill(torch::Tensor A,
                                             torch::Tensor B,
                                             torch::Tensor A_scales,
                                             torch::Tensor B_scales,
@@ -268,7 +267,6 @@ torch::Tensor block_scaled_gemm_fp8_prefill(torch::Tensor A,
         A_scales.stride(0), A_scales.stride(1),
         B_scales.stride(0), B_scales.stride(1), stream);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-    return C;
 }
 
 
@@ -293,7 +291,7 @@ bool supports_block_scaled_quant_gemm_fp8(int64_t M, int64_t N, int64_t K,
            b_group_n == 128 && b_group_k == 128;
 }
 
-torch::Tensor block_scaled_quant_gemm_fp8(torch::Tensor A,
+void block_scaled_quant_gemm_fp8(torch::Tensor A,
                                           torch::Tensor B,
                                           torch::Tensor B_scales,
                                           torch::Tensor C,
@@ -355,7 +353,6 @@ torch::Tensor block_scaled_quant_gemm_fp8(torch::Tensor A,
         static_cast<int>(b_group_k), B_stride0, B_stride1,
         B_scales.stride(0), B_scales.stride(1), pptr, splits, stream);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-    return C;
 }
 
 static void check_bf16_cuda(const torch::Tensor &x, const char *name) {
@@ -450,10 +447,13 @@ void flat_gdn_decode(torch::Tensor qkvz,
 }
 
 TORCH_LIBRARY(r9700_fp8, m) {
+    // C is written in place. Declared as a mutable input with a void return:
+    // functionalization under torch.compile rejects ops that *return* an aliased
+    // tensor, but accepts a mutable input + no return (as flat_gdn_decode does).
     m.def("gemm_fp8(Tensor A, Tensor B, int M, int N, int K) -> Tensor");
-    m.def("block_scaled_gemm_fp8(Tensor A, Tensor B, Tensor A_scales, Tensor B_scales, Tensor C, int M, int N, int K, int a_group_m, int a_group_k, int b_group_n, int b_group_k, int B_stride0, int B_stride1) -> Tensor");
-    m.def("block_scaled_gemm_fp8_prefill(Tensor A, Tensor B, Tensor A_scales, Tensor B_scales, Tensor C, int M, int N, int K, int a_group_m, int a_group_k, int b_group_n, int b_group_k, int B_stride0, int B_stride1) -> Tensor");
-    m.def("block_scaled_quant_gemm_fp8(Tensor A, Tensor B, Tensor B_scales, Tensor C, int M, int N, int K, int a_group_m, int a_group_k, int b_group_n, int b_group_k, int B_stride0, int B_stride1) -> Tensor");
+    m.def("block_scaled_gemm_fp8(Tensor A, Tensor B, Tensor A_scales, Tensor B_scales, Tensor(a!) C, int M, int N, int K, int a_group_m, int a_group_k, int b_group_n, int b_group_k, int B_stride0, int B_stride1) -> ()");
+    m.def("block_scaled_gemm_fp8_prefill(Tensor A, Tensor B, Tensor A_scales, Tensor B_scales, Tensor(a!) C, int M, int N, int K, int a_group_m, int a_group_k, int b_group_n, int b_group_k, int B_stride0, int B_stride1) -> ()");
+    m.def("block_scaled_quant_gemm_fp8(Tensor A, Tensor B, Tensor B_scales, Tensor(a!) C, int M, int N, int K, int a_group_m, int a_group_k, int b_group_n, int b_group_k, int B_stride0, int B_stride1) -> ()");
     m.def("supports_block_scaled_gemm_fp8(int M, int N, int K, int a_group_m, int a_group_k, int b_group_n, int b_group_k) -> bool");
     m.def("supports_block_scaled_gemm_fp8_prefill(int M, int N, int K, int a_group_m, int a_group_k, int b_group_n, int b_group_k) -> bool");
     m.def("supports_block_scaled_quant_gemm_fp8(int M, int N, int K, int a_group_m, int a_group_k, int b_group_n, int b_group_k) -> bool");
@@ -478,7 +478,8 @@ TORCH_LIBRARY_IMPL(r9700_fp8, CompositeExplicitAutograd, m) {
 }
 
 TORCH_LIBRARY(r9700_gdn, m) {
-    m.def("flat_gdn_decode(Tensor qkvz, Tensor ba, Tensor z_out, Tensor core_out, Tensor conv_state, Tensor conv_weight, Tensor ssm_state, Tensor A_log, Tensor dt_bias, Tensor state_indices, int num_actual_tokens, int H, int HV, int K, int V) -> ()");
+    // z_out, core_out, conv_state and ssm_state are all written in place.
+    m.def("flat_gdn_decode(Tensor qkvz, Tensor ba, Tensor(a!) z_out, Tensor(b!) core_out, Tensor(c!) conv_state, Tensor conv_weight, Tensor(d!) ssm_state, Tensor A_log, Tensor dt_bias, Tensor state_indices, int num_actual_tokens, int H, int HV, int K, int V) -> ()");
 }
 
 TORCH_LIBRARY_IMPL(r9700_gdn, CUDA, m) {
