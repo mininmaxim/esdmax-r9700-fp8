@@ -50,10 +50,16 @@ measured end-to-end through the vLLM OpenAI server.
 | fused quant+GEMM, serial scale scan | 7.0 |
 | + wave-parallel scale reduction | 11.4 |
 | + decode cudagraphs (`-cc.cudagraph_mode=FULL_DECODE_ONLY`) | 15.2 |
-| + split-K | **21.2** |
+| + split-K | 21.2 |
+| + hoisted scales, continuous K pipeline, N grid-stride | **26.5** |
 | bandwidth roofline (13.44 GB/GPU/token @ 580 GB/s) | 43.2 |
 
-Two kernel-side fixes account for 7.0 -> 11.4 -> 21.2:
+For reference, llama.cpp UD-Q8_K_XL on 2x RX 7900 XTX reaches 31 tok/s -- but at
+960 GB/s peak per GPU (~1.5x this card) while reading ~6% *more* bytes per token
+(Q8_K_XL is ~8.5 bpw vs FP8's 8.06). Normalized, that is ~51% of its roofline
+against our 61%.
+
+Four kernel-side fixes account for 7.0 -> 26.5:
 
 **Wave-parallel scale reduction.** `compute_row_group_scales` used one thread
 per row to scan `a_group_k` elements serially, inside the K-group loop, in every
@@ -66,25 +72,56 @@ butterfly `__shfl_xor` reduction across a wave.
 shapes (1 WG/CU), far too few waves in flight to hide GDDR6 latency on a
 bandwidth-bound GEMV. Splitting the K loop across `grid.y` multiplies workgroup
 count; each split writes an fp32 partial and a reduce kernel sums them (no
-atomics, so results stay deterministic).
+atomics, so results stay deterministic). 15.2 -> 21.2 tok/s.
 
-Roofline efficiency per shape, before -> after split-K:
+**Hoisted scales + continuous K pipeline.** Scales were recomputed inside the
+K-group loop (an extra barrier), and the double-buffer prefetch restarted every
+128 elements, so each group paid a cold-load stall. Now all scales for a block's
+K range are computed once into LDS and the K loop is continuous, with one barrier
+per BK=64 tile. B loads are also split out of the A loop so their count is a
+compile-time constant and the compiler issues 8 independent loads. Worth 13% of
+the GEMM path (42.1 -> 36.6 ms/token).
 
-| W(N,K) | grid.x | before | after |
-| --- | --- | --- | --- |
-| (5120, 8704) `down_proj` | 40 | 27% | 85% |
-| (5120, 3072) `out_proj` | 40 | 22% | 59% |
-| (7168, 5120) `attn_qkv` | 56 | 36% | 78% |
-| (8192, 5120) `gdn_in_proj` | 64 | 36% | 64% |
-| (17408, 5120) `gate_up_proj` | 136 | 56% | 55% |
+**N grid-stride.** Each workgroup keeps CTA_N=128 strided DRAM streams open, one
+per B row. Efficiency collapses as the number of *distinct* rows in flight
+(distinct `blockIdx.x` among resident workgroups, times 128) grows:
 
-`gate_up` is correctly left unsplit — grid.x=136 already fills the GPU, and
-forcing splits there *degrades* it (47.6% at `ESDMAX_FP8_SPLITK_WGS=512`).
+| rows in flight | 5120 | 7168 | 8192 | 16384 |
+| --- | --- | --- | --- | --- |
+| roofline efficiency | 81% | 66% | 69% | 47% |
+
+`gate_up` (N=17408, `grid.x`=136) sat at the bad end, and split-K cannot help it:
+splits add workgroups but not distinct `blockIdx.x`. Sweeping splits 1..8 at
+N=17408 moved efficiency by <1% (46.5% -> 50.3%). Capping `grid.x` and having
+each workgroup walk several N tiles sequentially took it 47% -> 72%.
+21.2 -> 26.5 tok/s.
+
+Roofline efficiency per shape, cold-DRAM, at the shipped defaults:
+
+| W(N,K) | ntiles_n | efficiency |
+| --- | --- | --- |
+| (5120, 8704) `down_proj` | 40 | 78% |
+| (5120, 3072) `out_proj` | 40 | 62% |
+| (7168, 5120) `attn_qkv` | 56 | 66% |
+| (8192, 5120) `gdn_in_proj` | 64 | 68% |
+| (17408, 5120) `gate_up_proj` | 136 | 72% |
 
 ## Tuning
 
-`ESDMAX_FP8_SPLITK_WGS` (default 128) — target resident workgroups used to pick
-the split count. 128 measured 21.2 tok/s end-to-end; 256 measured 20.3.
+- `ESDMAX_FP8_XBLOCKS` (default 32) — cap on `grid.x` for the M<=16 kernel. Each
+  workgroup walks `ceil(ntiles_n / cap)` N tiles. Uncapped (=136) gives 21.2 tok/s.
+- `ESDMAX_FP8_SPLITK_WGS` (default 256) — target resident workgroups used to pick
+  the split count. With `grid.x` capped, split-K is what refills the machine.
+
+## Benchmarking caveat
+
+Navi 48 has a **64 MB Infinity Cache**. Timing a GEMV against the same weight
+tensor in a loop measures LLC bandwidth, not DRAM, and reports >100% of the DRAM
+roofline for any B under 64 MB — which is four of the five decode shapes. It made
+`gate_up` (85 MB, the only one that does not fit) look uniquely broken when it was
+merely the only one being measured honestly. `bench_fp8_paths.py` rotates over
+~280 MB of distinct B buffers so every timed call is a cold DRAM read. Do not
+remove that rotation.
 
 ## Notes
 

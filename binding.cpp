@@ -279,11 +279,16 @@ static int input_dtype_id(const torch::Tensor &x) {
     TORCH_CHECK(false, "A must be bfloat16 or float16");
 }
 
+// The M<=16 kernel hoists all K-group activation scales into LDS, which caps K
+// at DECODE16_MAX_KG(128) * 128 = 16384. Larger K falls back to Triton.
+static constexpr int64_t kDecode16MaxK = 128 * 128;
+
 bool supports_block_scaled_quant_gemm_fp8(int64_t M, int64_t N, int64_t K,
                                          int64_t a_group_m, int64_t a_group_k,
                                          int64_t b_group_n, int64_t b_group_k) {
     return M > 0 && M <= 32 && N > 0 && K > 0 &&
            (N % 64) == 0 && (K % 64) == 0 &&
+           (M > 16 || K <= kDecode16MaxK) &&
            a_group_m == 1 && a_group_k == 128 &&
            b_group_n == 128 && b_group_k == 128;
 }
@@ -302,6 +307,9 @@ torch::Tensor block_scaled_quant_gemm_fp8(torch::Tensor A,
     TORCH_CHECK(K % 64 == 0, "K must be a multiple of 64");
     TORCH_CHECK(N % 64 == 0,
                 "N must be a multiple of 64 for the gfx1201 kernels");
+    TORCH_CHECK(M > 16 || K <= kDecode16MaxK,
+                "fused quant GEMM M<=16 path supports K <= ", kDecode16MaxK,
+                " (LDS-hoisted activation scales), got K=", K);
     TORCH_CHECK(a_group_m == 1 && a_group_k == 128,
                 "fused quant GEMM supports activation group shape (1,128) only");
     TORCH_CHECK(b_group_n == 128 && b_group_k == 128,

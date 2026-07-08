@@ -54,16 +54,22 @@ def load_ext() -> None:
 
 
 def timeit(fn, iters: int = 50, warmup: int = 10) -> float:
-    """Returns median GPU microseconds per call."""
-    for _ in range(warmup):
-        fn()
+    """Median GPU microseconds per call.
+
+    fn takes the iteration index so callers can rotate over cold weight buffers.
+    Navi 48 has a 64 MB Infinity Cache: re-timing the same B tensor in a loop
+    measures LLC bandwidth, not DRAM, and reports >100% of the DRAM roofline.
+    In real decode every weight is a cold DRAM read, so rotate.
+    """
+    for i in range(warmup):
+        fn(i)
     torch.cuda.synchronize()
     times = []
-    for _ in range(iters):
+    for i in range(iters):
         start = torch.cuda.Event(enable_timing=True)
         end = torch.cuda.Event(enable_timing=True)
         start.record()
-        fn()
+        fn(warmup + i)
         end.record()
         torch.cuda.synchronize()
         times.append(start.elapsed_time(end) * 1000.0)
@@ -75,12 +81,16 @@ def measure_read_bw(nbytes: int = 1 << 29) -> float:
     """Device streaming bandwidth in GB/s, via a large device-to-device copy.
 
     copy_ touches nbytes read + nbytes written, so effective read bandwidth for a
-    read-only kernel is approximated by the same number.
+    read-only kernel is approximated by the same number. 512 MB >> the 64 MB LLC,
+    so this is a genuine DRAM number.
     """
     src = torch.empty(nbytes, dtype=torch.uint8, device="cuda")
     dst = torch.empty_like(src)
-    us = timeit(lambda: dst.copy_(src), iters=20, warmup=5)
+    us = timeit(lambda _i: dst.copy_(src), iters=20, warmup=5)
     return (2 * nbytes) / (us * 1e-6) / 1e9
+
+
+LLC_BYTES = 64 << 20  # Navi 48 Infinity Cache
 
 
 def make_inputs(M: int, N: int, K: int, dtype=torch.bfloat16):
@@ -90,6 +100,12 @@ def make_inputs(M: int, N: int, K: int, dtype=torch.bfloat16):
     return a, b, bs
 
 
+def make_b_rotation(b: torch.Tensor) -> list[torch.Tensor]:
+    """Enough distinct copies of B that consecutive timed calls miss the LLC."""
+    nbuf = max(2, min(24, -(-4 * LLC_BYTES // b.numel())))
+    return [b] + [b.clone() for _ in range(nbuf - 1)]
+
+
 def run_shape(N: int, K: int, M: int, bw_gbs: float, tol: float):
     ops = torch.ops.r9700_fp8
     a, b, bs = make_inputs(M, N, K)
@@ -97,41 +113,40 @@ def run_shape(N: int, K: int, M: int, bw_gbs: float, tol: float):
     quant = QuantFP8(static=False, group_shape=GroupShape(1, BLOCK), use_ue8m0=False)
 
     s0, s1 = b.stride(0), b.stride(1)
+    bufs = make_b_rotation(b)
+    nb = len(bufs)
     results: dict[str, float] = {}
 
-    def call_fused():
+    def call_fused(i=0):
         return ops.block_scaled_quant_gemm_fp8(
-            a, b, bs, out, M, N, K, 1, BLOCK, BLOCK, BLOCK, s0, s1
+            a, bufs[i % nb], bs, out, M, N, K, 1, BLOCK, BLOCK, BLOCK, s0, s1
         )
 
-    def call_quant():
+    def call_quant(i=0):
         return quant(a)
 
     qa, qas = quant(a)
 
-    def call_gemm():
+    def _gemm(bi: torch.Tensor, q, qs):
         o = torch.empty(M, N, device="cuda", dtype=torch.bfloat16)
         gemm = (
             ops.block_scaled_gemm_fp8
             if M <= 32
             else ops.block_scaled_gemm_fp8_prefill
         )
-        return gemm(qa, b, qas, bs, o, M, N, K, 1, BLOCK, BLOCK, BLOCK, s0, s1)
+        return gemm(q, bi, qs, bs, o, M, N, K, 1, BLOCK, BLOCK, BLOCK, s0, s1)
 
-    def call_split():
+    def call_gemm(i=0):
+        return _gemm(bufs[i % nb], qa, qas)
+
+    def call_split(i=0):
         q, qs = quant(a)
-        o = torch.empty(M, N, device="cuda", dtype=torch.bfloat16)
-        gemm = (
-            ops.block_scaled_gemm_fp8
-            if M <= 32
-            else ops.block_scaled_gemm_fp8_prefill
-        )
-        return gemm(q, b, qs, bs, o, M, N, K, 1, BLOCK, BLOCK, BLOCK, s0, s1)
+        return _gemm(bufs[i % nb], q, qs)
 
-    def call_triton():
+    def call_triton(i=0):
         q, qs = quant(a)
         return torch.ops.vllm.w8a8_triton_block_scaled_mm_func(
-            q, b, qs, bs, [BLOCK, BLOCK], torch.bfloat16
+            q, bufs[i % nb], qs, bs, [BLOCK, BLOCK], torch.bfloat16
         )
 
     if M <= 32:

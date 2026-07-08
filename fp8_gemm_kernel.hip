@@ -21,6 +21,10 @@ static constexpr int DECODE32_CTA_N = 64;
 static constexpr int DECODE16_N_FRAGS = DECODE16_CTA_N / 16;
 static constexpr int DECODE32_N_FRAGS = DECODE32_CTA_N / 16;
 static constexpr int DECODE_THREADS = 256;
+// Max K-groups whose activation scales are hoisted into LDS by the M<=16 fused
+// kernel. 128 groups x 128 elements = K <= 16384. LDS cost 16*128*4 = 8 KiB,
+// bringing the M<=16 kernel to 27776 B, still 2 blocks/CU under the 64 KiB cap.
+static constexpr int DECODE16_MAX_KG = 128;
 
 __device__ __forceinline__ void zero8(v8f &x) {
 #pragma unroll
@@ -678,63 +682,167 @@ __device__ __forceinline__ void add_scaled_acc_16x16_fused_a(
     }
 }
 
-__device__ __forceinline__ void fused_quant_decode16_body(
-    const void *A, int A_dtype, const int *B, const float *B_scales,
-    void *C, int C_dtype, int M, int N, int K,
-    int a_group_k, int b_group_n, int64_t Bs_stride0, int64_t Bs_stride1,
-    int B_i32_stride,
-    int ldsA[2][16][LDS_STRIDE], int ldsB[2][DECODE16_CTA_N][LDS_STRIDE],
-    float row_scales[16]) {
-    int lane = threadIdx.x & 31;
-    int wave = threadIdx.x >> 5;
-    int block_n = blockIdx.x * DECODE16_CTA_N;
-    bool active = wave < DECODE16_N_FRAGS;
-    int frag_n = wave;
-    v8f total;
-    zero8(total);
-    for (int kg = 0; kg < K; kg += a_group_k) {
-        int block_end = kg + a_group_k;
-        if (block_end > K) block_end = K;
-        int k_group_idx = kg / a_group_k;
-        compute_row_group_scales(A, A_dtype, M, K, kg, a_group_k, row_scales, 16);
-        __syncthreads();
-        v8f acc;
-        zero8(acc);
-        load_fused_quant_decode_tile<16, DECODE16_CTA_N>(0, A, A_dtype, B, M, K,
-            B_i32_stride, block_n, kg, row_scales, ldsA, ldsB);
-        __syncthreads();
-        int cur = 0;
-        for (int k0 = kg; k0 < block_end; k0 += BK) {
-            int next = cur ^ 1;
-            int next_k = k0 + BK;
-            if (next_k < block_end) {
-                load_fused_quant_decode_tile<16, DECODE16_CTA_N>(next, A, A_dtype, B,
-                    M, K, B_i32_stride, block_n, next_k, row_scales, ldsA, ldsB);
-            }
+// ---------------------------------------------------------------------------
+// M<=16 fused quant+GEMM inner loop.
+//
+// The scales for every K-group in this block's range are computed once, up
+// front, into LDS. The K loop is then continuous: one global->LDS tile per
+// BK=64 slice, double buffered across group boundaries, one __syncthreads() per
+// tile. The previous version recomputed scales inside the group loop (extra
+// barrier) and restarted the prefetch pipeline every 128 elements, so every
+// group paid a cold-load stall and ~2 barriers per tile.
+//
+// The B loads are also split out of the A loop so their count is a compile-time
+// constant (CTA_N*KPACK/DECODE_THREADS == 8), letting the compiler unroll and
+// issue 8 independent global loads -- memory-level parallelism this kernel
+// needs, being latency bound rather than bandwidth bound at these grid sizes.
+// ---------------------------------------------------------------------------
+
+__device__ __forceinline__ void compute_row_group_scales_range(
+    const void *A, int A_dtype, int M, int K, int a_group_k,
+    int kg_begin, int kg_end, float *scales, int max_kg) {
+    constexpr int kWaves = DECODE_THREADS / 32;
+    const int lane = threadIdx.x & 31;
+    const int wave = threadIdx.x >> 5;
+    const int ngroups = kg_end - kg_begin;
+    const int total = M * ngroups;
+    for (int idx = wave; idx < total; idx += kWaves) {
+        int row = idx / ngroups;
+        int g = kg_begin + (idx % ngroups);
+        int beg = g * a_group_k;
+        int end = beg + a_group_k;
+        if (end > K) end = K;
+        float mx = 0.0f;
+        for (int k = beg + lane; k < end; k += 32) {
+            mx = fmaxf(mx, fabsf(load_a_f32(A, A_dtype, row * K + k)));
+        }
 #pragma unroll
-            for (int kk = 0; kk < BK; kk += 16) {
-                if (active) {
-                    int kp = (kk >> 2) + ((lane >> 4) << 1);
-                    v2i a;
-                    a[0] = ldsA[cur][lane & 15][kp + 0];
-                    a[1] = ldsA[cur][lane & 15][kp + 1];
-                    v2i b;
-                    b[0] = ldsB[cur][frag_n * 16 + (lane & 15)][kp + 0];
-                    b[1] = ldsB[cur][frag_n * 16 + (lane & 15)][kp + 1];
-                    acc = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a, b, acc);
-                }
-            }
-            __syncthreads();
-            cur = next;
+        for (int off = 16; off > 0; off >>= 1) {
+            mx = fmaxf(mx, __shfl_xor(mx, off, 32));
         }
-        if (active) {
-            add_scaled_acc_16x16_fused_a(total, acc, M, N, 0,
-                block_n + frag_n * 16, k_group_idx, row_scales, B_scales,
+        if (lane == 0) {
+            scales[row * max_kg + g] = fmaxf(mx / 448.0f, 1.0f / (448.0f * 512.0f));
+        }
+    }
+    // Rows >= M are never read: the tile loader guards on row < M and the
+    // accumulator guards on gm < M. No need to fill them.
+}
+
+template <int CTA_N_SMALL>
+__device__ __forceinline__ void load_fused_quant_tile_v2(
+    int buf, const void *A, int A_dtype, const int *B,
+    int M, int K, int B_i32_stride, int block_n, int k0, int g,
+    const float *scales, int max_kg,
+    int ldsA[2][16][LDS_STRIDE], int ldsB[2][CTA_N_SMALL][LDS_STRIDE]) {
+    constexpr int total_a = 16 * KPACK;              // 256 == DECODE_THREADS
+    constexpr int total_b = CTA_N_SMALL * KPACK;     // 2048
+    static_assert(total_a == DECODE_THREADS, "one A element per thread");
+    static_assert(total_b % DECODE_THREADS == 0, "B loads must unroll evenly");
+
+    {
+        int row = threadIdx.x >> 4;
+        int kp = threadIdx.x & 15;
+        int k = k0 + (kp << 2);
+        int packed = 0;
+        if (row < M) {
+            float inv_scale = 1.0f / scales[row * max_kg + g];
+            float x0 = load_a_f32(A, A_dtype, row * K + k + 0) * inv_scale;
+            float x1 = load_a_f32(A, A_dtype, row * K + k + 1) * inv_scale;
+            float x2 = load_a_f32(A, A_dtype, row * K + k + 2) * inv_scale;
+            float x3 = load_a_f32(A, A_dtype, row * K + k + 3) * inv_scale;
+            packed = pack4_e4m3(x0, x1, x2, x3);
+        }
+        ldsA[buf][row][kp] = packed;
+    }
+#pragma unroll
+    for (int i = 0; i < total_b / DECODE_THREADS; ++i) {
+        int blinear = threadIdx.x + i * DECODE_THREADS;
+        int row = blinear >> 4;
+        int kp = blinear & 15;
+        ldsB[buf][row][kp] = B[(block_n + row) * B_i32_stride + (k0 >> 2) + kp];
+    }
+}
+
+__device__ __forceinline__ void add_scaled_acc_16x16_v2(
+    v8f &total, v8f acc, int M, int N, int base_m, int base_n,
+    int g, const float *scales, int max_kg, const float *B_scales,
+    int b_group_n, int64_t Bs_stride0, int64_t Bs_stride1) {
+    int lane = threadIdx.x & 31;
+    int row = lane & 15;
+    int col_group = (lane >> 4) * 8;
+    int gn = base_n + row;
+    float b_scale = 0.0f;
+    if (gn < N) {
+        int b_group = gn / b_group_n;
+        b_scale = B_scales[b_group * Bs_stride0 + g * Bs_stride1];
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        int gm = base_m + col_group + i;
+        if (gm < M && gn < N) {
+            total[i] += acc[i] * scales[gm * max_kg + g] * b_scale;
+        }
+    }
+}
+
+// Accumulates one N-tile over this block's [kg_begin, kg_end) K-group range.
+// Assumes `scales` is already populated and a __syncthreads() has followed.
+__device__ __forceinline__ v8f fused_quant_decode16_accum_tile(
+    const void *A, int A_dtype, const int *B, const float *B_scales,
+    int M, int N, int K, int a_group_k, int b_group_n,
+    int64_t Bs_stride0, int64_t Bs_stride1, int B_i32_stride,
+    int kg_begin, int kg_end, int block_n,
+    int ldsA[2][16][LDS_STRIDE], int ldsB[2][DECODE16_CTA_N][LDS_STRIDE],
+    float *scales) {
+    const int lane = threadIdx.x & 31;
+    const int frag_n = threadIdx.x >> 5;   // DECODE16_N_FRAGS == waves == 8
+    const int tiles_per_group = a_group_k / BK;
+
+    v8f total, acc;
+    zero8(total);
+    zero8(acc);
+
+    const int ntiles = K / BK;
+    int t_begin = kg_begin * tiles_per_group;
+    int t_end = kg_end * tiles_per_group;
+    if (t_end > ntiles) t_end = ntiles;
+
+    load_fused_quant_tile_v2<DECODE16_CTA_N>(0, A, A_dtype, B, M, K, B_i32_stride,
+        block_n, t_begin * BK, kg_begin, scales, DECODE16_MAX_KG, ldsA, ldsB);
+    __syncthreads();
+
+    int cur = 0;
+    for (int t = t_begin; t < t_end; ++t) {
+        if (t + 1 < t_end) {
+            // Writes buf cur^1, which every wave finished reading before the
+            // barrier that ended iteration t-1. Safe to overlap with compute.
+            load_fused_quant_tile_v2<DECODE16_CTA_N>(cur ^ 1, A, A_dtype, B, M, K,
+                B_i32_stride, block_n, (t + 1) * BK,
+                (t + 1) / tiles_per_group, scales, DECODE16_MAX_KG, ldsA, ldsB);
+        }
+#pragma unroll
+        for (int kk = 0; kk < BK; kk += 16) {
+            int kp = (kk >> 2) + ((lane >> 4) << 1);
+            v2i a;
+            a[0] = ldsA[cur][lane & 15][kp + 0];
+            a[1] = ldsA[cur][lane & 15][kp + 1];
+            v2i b;
+            b[0] = ldsB[cur][frag_n * 16 + (lane & 15)][kp + 0];
+            b[1] = ldsB[cur][frag_n * 16 + (lane & 15)][kp + 1];
+            acc = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a, b, acc);
+        }
+        // Fold at a group boundary, and at the tail if K is not a whole number
+        // of groups.
+        if ((t + 1) % tiles_per_group == 0 || t + 1 == t_end) {
+            add_scaled_acc_16x16_v2(total, acc, M, N, 0, block_n + frag_n * 16,
+                t / tiles_per_group, scales, DECODE16_MAX_KG, B_scales,
                 b_group_n, Bs_stride0, Bs_stride1);
+            zero8(acc);
         }
         __syncthreads();
+        cur ^= 1;
     }
-    if (active) store_wmma_16x16_any(C, C_dtype, M, N, 0, block_n + frag_n * 16, total);
+    return total;
 }
 
 __device__ __forceinline__ void fused_quant_decode32_body(
@@ -821,84 +929,35 @@ __device__ __forceinline__ void store_f32_16x16(
     }
 }
 
-__device__ __forceinline__ void fused_quant_decode16_splitk_body(
-    const void *A, int A_dtype, const int *B, const float *B_scales,
-    float * __restrict__ Cpart, int M, int N, int K,
-    int a_group_k, int b_group_n, int64_t Bs_stride0, int64_t Bs_stride1,
-    int B_i32_stride, int kg_begin, int kg_end,
-    int ldsA[2][16][LDS_STRIDE], int ldsB[2][DECODE16_CTA_N][LDS_STRIDE],
-    float row_scales[16]) {
-    int lane = threadIdx.x & 31;
-    int wave = threadIdx.x >> 5;
-    int block_n = blockIdx.x * DECODE16_CTA_N;
-    bool active = wave < DECODE16_N_FRAGS;
-    int frag_n = wave;
-    v8f total;
-    zero8(total);
-    for (int kgi = kg_begin; kgi < kg_end; ++kgi) {
-        int kg = kgi * a_group_k;
-        int block_end = kg + a_group_k;
-        if (block_end > K) block_end = K;
-        compute_row_group_scales(A, A_dtype, M, K, kg, a_group_k, row_scales, 16);
-        __syncthreads();
-        v8f acc;
-        zero8(acc);
-        load_fused_quant_decode_tile<16, DECODE16_CTA_N>(0, A, A_dtype, B, M, K,
-            B_i32_stride, block_n, kg, row_scales, ldsA, ldsB);
-        __syncthreads();
-        int cur = 0;
-        for (int k0 = kg; k0 < block_end; k0 += BK) {
-            int next = cur ^ 1;
-            int next_k = k0 + BK;
-            if (next_k < block_end) {
-                load_fused_quant_decode_tile<16, DECODE16_CTA_N>(next, A, A_dtype, B,
-                    M, K, B_i32_stride, block_n, next_k, row_scales, ldsA, ldsB);
-            }
-#pragma unroll
-            for (int kk = 0; kk < BK; kk += 16) {
-                if (active) {
-                    int kp = (kk >> 2) + ((lane >> 4) << 1);
-                    v2i a;
-                    a[0] = ldsA[cur][lane & 15][kp + 0];
-                    a[1] = ldsA[cur][lane & 15][kp + 1];
-                    v2i b;
-                    b[0] = ldsB[cur][frag_n * 16 + (lane & 15)][kp + 0];
-                    b[1] = ldsB[cur][frag_n * 16 + (lane & 15)][kp + 1];
-                    acc = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a, b, acc);
-                }
-            }
-            __syncthreads();
-            cur = next;
-        }
-        if (active) {
-            add_scaled_acc_16x16_fused_a(total, acc, M, N, 0,
-                block_n + frag_n * 16, kgi, row_scales, B_scales,
-                b_group_n, Bs_stride0, Bs_stride1);
-        }
-        __syncthreads();
-    }
-    if (active) store_f32_16x16(Cpart, M, N, 0, block_n + frag_n * 16, total);
-}
-
 __global__ __launch_bounds__(DECODE_THREADS, 2)
 void fp8_block_scaled_quant_gemm_m16_splitk_kernel(
     const void* __restrict__ A, int A_dtype, const int* __restrict__ B,
     const float* __restrict__ B_scales, float* __restrict__ Cpart,
     int M, int N, int K, int a_group_k, int b_group_n,
     int64_t Bs_stride0, int64_t Bs_stride1, int B_i32_stride,
-    int kg_total, int kg_per_split) {
+    int kg_total, int kg_per_split, int ntiles_n) {
 #if defined(__gfx1201__)
     __shared__ int ldsA[2][16][LDS_STRIDE];
     __shared__ int ldsB[2][DECODE16_CTA_N][LDS_STRIDE];
-    __shared__ float row_scales[16];
+    __shared__ float scales[16 * DECODE16_MAX_KG];
     int kg_begin = blockIdx.y * kg_per_split;
     if (kg_begin >= kg_total) return;   // block-uniform: safe before __syncthreads
     int kg_end = kg_begin + kg_per_split;
     if (kg_end > kg_total) kg_end = kg_total;
+
+    // Scales depend only on A and the K range, not on the N tile: hoist.
+    compute_row_group_scales_range(A, A_dtype, M, K, a_group_k, kg_begin, kg_end,
+                                   scales, DECODE16_MAX_KG);
+    __syncthreads();
+
     float *mine = Cpart + static_cast<size_t>(blockIdx.y) * M * N;
-    fused_quant_decode16_splitk_body(A, A_dtype, B, B_scales, mine, M, N, K,
-        a_group_k, b_group_n, Bs_stride0, Bs_stride1, B_i32_stride,
-        kg_begin, kg_end, ldsA, ldsB, row_scales);
+    for (int xi = blockIdx.x; xi < ntiles_n; xi += gridDim.x) {
+        v8f total = fused_quant_decode16_accum_tile(A, A_dtype, B, B_scales, M, N, K,
+            a_group_k, b_group_n, Bs_stride0, Bs_stride1, B_i32_stride,
+            kg_begin, kg_end, xi * DECODE16_CTA_N, ldsA, ldsB, scales);
+        store_f32_16x16(mine, M, N, 0,
+            xi * DECODE16_CTA_N + (threadIdx.x >> 5) * 16, total);
+    }
 #endif
 }
 
@@ -912,14 +971,14 @@ void fp8_splitk_reduce_kernel(const float* __restrict__ P, void* __restrict__ C,
     store_scaled_value(C, C_dtype, idx, s);
 }
 
-// Workgroups we aim to have resident. 128 (2 per CU) measured best end-to-end on
-// the Qwen3.6-27B decode shapes: 21.2 tps vs 20.3 at 256. Splitting harder buys
-// nothing once grid.x alone fills the GPU, and costs an extra fp32 partial pass.
+// Workgroups we aim to have resident. Once grid.x is capped by
+// decode16_xblocks_cap(), split-K is what refills the machine, so the best
+// target rose from 128 to 256 (26.5 vs ~24 tok/s end-to-end).
 static int splitk_target_wgs() {
     static int cached = -1;
     if (cached < 0) {
         const char *s = getenv("ESDMAX_FP8_SPLITK_WGS");
-        int t = s ? atoi(s) : 128;
+        int t = s ? atoi(s) : 256;
         cached = t < 1 ? 1 : t;
     }
     return cached;
@@ -928,8 +987,32 @@ static int splitk_target_wgs() {
 static constexpr int SPLITK_MIN_GROUPS = 4;   // don't slice K too thin
 static constexpr int SPLITK_MAX = 8;
 
+// Each workgroup keeps DECODE16_CTA_N (=128) strided DRAM streams open, one per
+// B row. Efficiency falls sharply as the number of *distinct* rows in flight
+// (distinct blockIdx.x among resident workgroups, times 128) grows past ~8K:
+// measured 81% at 5120 rows, 69% at 8192, 47% at 16384. Split-K adds workgroups
+// but not distinct blockIdx.x, so it cannot fix this. Capping grid.x and having
+// each workgroup walk several N tiles sequentially does.
+static int decode16_xblocks_cap() {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *s = getenv("ESDMAX_FP8_XBLOCKS");
+        int t = s ? atoi(s) : 32;   // 26.5 tok/s; 40 -> 26.2, uncapped -> 21.2
+        cached = t < 1 ? 1 : t;
+    }
+    return cached;
+}
+
+static inline int decode16_xblocks(int N) {
+    int ntiles_n = (N + DECODE16_CTA_N - 1) / DECODE16_CTA_N;
+    int cap = decode16_xblocks_cap();
+    if (ntiles_n <= cap) return ntiles_n;
+    int tiles_per_wg = (ntiles_n + cap - 1) / cap;
+    return (ntiles_n + tiles_per_wg - 1) / tiles_per_wg;
+}
+
 static inline int splitk_groups_per_split(int N, int K, int a_group_k) {
-    int grid_x = (N + DECODE16_CTA_N - 1) / DECODE16_CTA_N;
+    int grid_x = decode16_xblocks(N);
     int kg_total = (K + a_group_k - 1) / a_group_k;
     int want = (splitk_target_wgs() + grid_x - 1) / grid_x;
     if (want < 1) want = 1;
@@ -956,14 +1039,24 @@ void fp8_block_scaled_quant_gemm_m16_kernel(
     const void* __restrict__ A, int A_dtype, const int* __restrict__ B,
     const float* __restrict__ B_scales, void* __restrict__ C, int C_dtype,
     int M, int N, int K, int a_group_k, int b_group_n,
-    int64_t Bs_stride0, int64_t Bs_stride1, int B_i32_stride) {
+    int64_t Bs_stride0, int64_t Bs_stride1, int B_i32_stride, int ntiles_n) {
 #if defined(__gfx1201__)
     __shared__ int ldsA[2][16][LDS_STRIDE];
     __shared__ int ldsB[2][DECODE16_CTA_N][LDS_STRIDE];
-    __shared__ float row_scales[16];
-    fused_quant_decode16_body(A, A_dtype, B, B_scales, C, C_dtype, M, N, K,
-        a_group_k, b_group_n, Bs_stride0, Bs_stride1, B_i32_stride,
-        ldsA, ldsB, row_scales);
+    __shared__ float scales[16 * DECODE16_MAX_KG];
+    int kg_total = (K + a_group_k - 1) / a_group_k;
+
+    compute_row_group_scales_range(A, A_dtype, M, K, a_group_k, 0, kg_total,
+                                   scales, DECODE16_MAX_KG);
+    __syncthreads();
+
+    for (int xi = blockIdx.x; xi < ntiles_n; xi += gridDim.x) {
+        v8f total = fused_quant_decode16_accum_tile(A, A_dtype, B, B_scales, M, N, K,
+            a_group_k, b_group_n, Bs_stride0, Bs_stride1, B_i32_stride,
+            0, kg_total, xi * DECODE16_CTA_N, ldsA, ldsB, scales);
+        store_wmma_16x16_any(C, C_dtype, M, N, 0,
+            xi * DECODE16_CTA_N + (threadIdx.x >> 5) * 16, total);
+    }
 #endif
 }
 
@@ -998,25 +1091,26 @@ extern "C" void r9700_fp8_block_scaled_quant_gemm_fp8_launcher(
     hipStream_t stream) {
     const int *B = reinterpret_cast<const int *>(B_bytes);
     int B_i32_stride = static_cast<int>(B_stride0 / 4);
+    int ntiles_n = (N + DECODE16_CTA_N - 1) / DECODE16_CTA_N;
     if (M <= 16 && splits > 1 && partials != nullptr) {
         int kg_total = (K + a_group_k - 1) / a_group_k;
         int per = splitk_groups_per_split(N, K, a_group_k);
         dim3 block(DECODE_THREADS);
-        dim3 grid((N + DECODE16_CTA_N - 1) / DECODE16_CTA_N, splits);
+        dim3 grid(decode16_xblocks(N), splits);
         hipLaunchKernelGGL((fp8_block_scaled_quant_gemm_m16_splitk_kernel),
             dim3(grid), dim3(block), 0, stream, A, A_dtype, B, B_scales,
             partials, M, N, K, a_group_k, b_group_n, Bs_stride0, Bs_stride1,
-            B_i32_stride, kg_total, per);
+            B_i32_stride, kg_total, per, ntiles_n);
         int MN = M * N;
         hipLaunchKernelGGL((fp8_splitk_reduce_kernel), dim3((MN + 255) / 256),
             dim3(256), 0, stream, partials, C, C_dtype, MN, splits);
     } else if (M <= 16) {
         dim3 block(DECODE_THREADS);
-        dim3 grid((N + DECODE16_CTA_N - 1) / DECODE16_CTA_N);
+        dim3 grid(decode16_xblocks(N));
         hipLaunchKernelGGL((fp8_block_scaled_quant_gemm_m16_kernel), dim3(grid),
             dim3(block), 0, stream, A, A_dtype, B, B_scales, C, C_dtype,
             M, N, K, a_group_k, b_group_n, Bs_stride0, Bs_stride1,
-            B_i32_stride);
+            B_i32_stride, ntiles_n);
     } else {
         dim3 block(DECODE_THREADS);
         dim3 grid((N + DECODE32_CTA_N - 1) / DECODE32_CTA_N);
