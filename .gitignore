@@ -1,0 +1,13 @@
+# build artifacts
+build/
+*.so
+*.o
+*.bc
+*.hipi
+*.hipfb
+
+# torch's BuildExtension regenerates this from fp8_gemm_kernel.hip
+fp8_gemm_kernel_hip.hip
+
+__pycache__/
+.pytest_cache/
