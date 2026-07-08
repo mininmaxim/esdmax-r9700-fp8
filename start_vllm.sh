@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
 # Start the vLLM OpenAI server for Qwen3.6-27B-FP8 on 2x AMD R9700 (gfx1201)
-# with the ESDMAX FP8 kernels. Verified ~26.5 tok/s decode, single stream.
+# with the ESDMAX FP8 kernels + MTP speculative decoding.
+# Verified: ~55 tok/s single stream (MTP), ~188 tok/s aggregate at 8 concurrent.
 #
 # Usage:
-#   ./start_vllm.sh                 # run with defaults
+#   ./start_vllm.sh                 # run with defaults (MTP on)
 #   PORT=8001 ./start_vllm.sh       # override any KNOB below via env
+#   SPEC_TOKENS=0 ./start_vllm.sh   # disable MTP (plain decode, 26.5 tok/s)
 #   ./start_vllm.sh --max-model-len 4096   # extra args are appended to vllm serve
 #
 # Overridable knobs (env):
-#   MODEL, PORT, TP, MAX_MODEL_LEN, MAX_NUM_SEQS, GPU_MEM_UTIL, KERNEL_DIR, VENV
+#   MODEL, PORT, TP, MAX_MODEL_LEN, MAX_NUM_SEQS, MAX_BATCHED_TOKENS,
+#   GPU_MEM_UTIL, SPEC_TOKENS, KERNEL_DIR, VENV
 set -euo pipefail
 
 # ---- knobs -----------------------------------------------------------------
@@ -17,6 +20,14 @@ PORT="${PORT:-8000}"
 TP="${TP:-2}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-2048}"
 MAX_NUM_SEQS="${MAX_NUM_SEQS:-8}"
+# MTP multi-token prediction: draft this many tokens/step. The checkpoint ships
+# one MTP layer; k=3 measured best single-stream (55 tok/s, ~98% acceptance).
+# It is lossless at temperature 0 -- the target model verifies every token.
+# Set SPEC_TOKENS=0 to disable.
+SPEC_TOKENS="${SPEC_TOKENS:-3}"
+# Give the scheduler headroom for the extra draft-token slots (silences the
+# max_num_scheduled_tokens warning and helps prefill chunks).
+MAX_BATCHED_TOKENS="${MAX_BATCHED_TOKENS:-8192}"
 GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.92}"
 KERNEL_DIR="${KERNEL_DIR:-/opt/ai/tests/kernels/gfx1201}"
 VENV="${VENV:-/opt/ai/pvenv}"
@@ -73,6 +84,13 @@ export ESDMAX_FP8_DEBUG=0
 export ESDMAX_FP8_SYNC_DEBUG=0
 export ESDMAX_PROFILE=0
 
+# MTP speculative decoding (lossless at temp 0). Off when SPEC_TOKENS=0.
+SPEC_ARGS=()
+if [ "$SPEC_TOKENS" -gt 0 ] 2>/dev/null; then
+    SPEC_ARGS=(--speculative-config "{\"method\":\"qwen3_5_mtp\",\"num_speculative_tokens\":$SPEC_TOKENS}")
+    echo "MTP speculative decoding ON: num_speculative_tokens=$SPEC_TOKENS"
+fi
+
 echo "starting vLLM: model=$MODEL port=$PORT tp=$TP max_len=$MAX_MODEL_LEN kernels=$KERNEL_DIR"
 
 # -cc.mode=none: skip Dynamo (the extension is not fully compile-traceable yet).
@@ -84,9 +102,11 @@ exec "$PY" -m vllm.entrypoints.openai.api_server \
     --tensor-parallel-size "$TP" \
     --max-model-len "$MAX_MODEL_LEN" \
     --max-num-seqs "$MAX_NUM_SEQS" \
+    --max-num-batched-tokens "$MAX_BATCHED_TOKENS" \
     --gpu-memory-utilization "$GPU_MEM_UTIL" \
     -cc.mode=none \
     -cc.cudagraph_mode=FULL_DECODE_ONLY \
+    "${SPEC_ARGS[@]}" \
     "$@"
 
 # ---------------------------------------------------------------------------
