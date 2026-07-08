@@ -208,7 +208,8 @@ void block_scaled_gemm_fp8(torch::Tensor A,
 bool supports_block_scaled_gemm_fp8_prefill(int64_t M, int64_t N, int64_t K,
                                            int64_t a_group_m, int64_t a_group_k,
                                            int64_t b_group_n, int64_t b_group_k) {
-    return M > 32 && (M % 64) == 0 && N > 0 && K > 0 &&
+    // M need not be a multiple of 64: the kernel guards the ragged final m-tile.
+    return M > 32 && N > 0 && K > 0 &&
            (N % 64) == 0 && (K % 64) == 0 &&
            a_group_m > 0 && a_group_k > 0 &&
            b_group_n > 0 && b_group_k > 0 &&
@@ -225,8 +226,6 @@ void block_scaled_gemm_fp8_prefill(torch::Tensor A,
                                             int64_t b_group_n, int64_t b_group_k,
                                             int64_t B_stride0, int64_t B_stride1) {
     TORCH_CHECK(M > 32, "block_scaled_gemm_fp8_prefill requires M > 32");
-    TORCH_CHECK((M % 64) == 0,
-                "block_scaled_gemm_fp8_prefill prototype requires M multiple of 64");
     TORCH_CHECK(N > 0 && K > 0, "N and K must be positive");
     TORCH_CHECK(K % 64 == 0, "K must be a multiple of 64");
     TORCH_CHECK(N % 64 == 0,

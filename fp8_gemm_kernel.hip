@@ -44,10 +44,16 @@ __device__ __forceinline__ void store_wmma_16x16(
     }
 }
 
-__device__ __forceinline__ void load_ab_tile_64x64(
+// full_m: caller guarantees block_m + CTA_M <= M, so no A row is out of bounds.
+// Templated on it so the aligned/interior tiles keep the unguarded fast path and
+// only the ragged final m-tile (M % 64 != 0) pays the row-bounds check. A rows
+// past M load 0; their outputs are masked at store time. B is safe because
+// N % 64 == 0 is required, so block_n + row < N always.
+template <bool full_m>
+__device__ __forceinline__ void load_ab_tile_64x64_impl(
     int buf, const int *A, const int *B,
     int A_i32_stride, int B_i32_stride,
-    int block_m, int block_n, int k0,
+    int block_m, int block_n, int k0, int M,
     int ldsA[2][CTA_M][LDS_STRIDE],
     int ldsB[2][CTA_N][LDS_STRIDE]) {
     int tid = threadIdx.x;
@@ -56,9 +62,25 @@ __device__ __forceinline__ void load_ab_tile_64x64(
         int linear = tid + i * THREADS;
         int row = linear >> 4;
         int kp = linear & 15;
-        ldsA[buf][row][kp] = A[(block_m + row) * A_i32_stride + (k0 >> 2) + kp];
+        int arow = block_m + row;
+        if (full_m || arow < M) {
+            ldsA[buf][row][kp] = A[arow * A_i32_stride + (k0 >> 2) + kp];
+        } else {
+            ldsA[buf][row][kp] = 0;
+        }
         ldsB[buf][row][kp] = B[(block_n + row) * B_i32_stride + (k0 >> 2) + kp];
     }
+}
+
+// Back-compat wrapper for the non-block gemm64 path (M rounded up externally).
+__device__ __forceinline__ void load_ab_tile_64x64(
+    int buf, const int *A, const int *B,
+    int A_i32_stride, int B_i32_stride,
+    int block_m, int block_n, int k0,
+    int ldsA[2][CTA_M][LDS_STRIDE],
+    int ldsB[2][CTA_N][LDS_STRIDE]) {
+    load_ab_tile_64x64_impl<true>(buf, A, B, A_i32_stride, B_i32_stride,
+                                  block_m, block_n, k0, 0, ldsA, ldsB);
 }
 
 __global__ __launch_bounds__(THREADS, 2)
@@ -482,6 +504,11 @@ void fp8_block_scaled_gemm_m32_kernel(
 }
 
 
+// GUARD=false: M is a multiple of 64, every m-tile is full -> the original
+// unguarded fast path, zero extra instructions. GUARD=true: the ragged final
+// m-tile bounds-checks A rows; interior tiles still take the fast path via the
+// per-workgroup full_m branch. The launcher picks GUARD by M % 64.
+template <bool GUARD>
 __global__ __launch_bounds__(THREADS, 2)
 void fp8_block_scaled_gemm64_kernel(
     const int* __restrict__ A, const int* __restrict__ B,
@@ -501,6 +528,9 @@ void fp8_block_scaled_gemm64_kernel(
     int frag_m = wave & 3;
     int frag_n0 = (wave >> 2) * 2;
     int frag_n1 = frag_n0 + 1;
+    // GUARD=false collapses full_m to a compile-time true, so the loads below
+    // reduce to the original unguarded fast path with no branch.
+    const bool full_m = GUARD ? ((block_m + CTA_M) <= M) : true;
     v8f total0, total1;
     zero8(total0);
     zero8(total1);
@@ -511,16 +541,26 @@ void fp8_block_scaled_gemm64_kernel(
         v8f acc0, acc1;
         zero8(acc0);
         zero8(acc1);
-        load_ab_tile_64x64(0, A, B, A_i32_stride, B_i32_stride,
-                           block_m, block_n, kg, ldsA, ldsB);
+        if (full_m) {
+            load_ab_tile_64x64_impl<true>(0, A, B, A_i32_stride, B_i32_stride,
+                                          block_m, block_n, kg, M, ldsA, ldsB);
+        } else {
+            load_ab_tile_64x64_impl<false>(0, A, B, A_i32_stride, B_i32_stride,
+                                           block_m, block_n, kg, M, ldsA, ldsB);
+        }
         __syncthreads();
         int cur = 0;
         for (int k0 = kg; k0 < block_end; k0 += BK) {
             int next = cur ^ 1;
             int next_k = k0 + BK;
             if (next_k < block_end) {
-                load_ab_tile_64x64(next, A, B, A_i32_stride, B_i32_stride,
-                                   block_m, block_n, next_k, ldsA, ldsB);
+                if (full_m) {
+                    load_ab_tile_64x64_impl<true>(next, A, B, A_i32_stride,
+                        B_i32_stride, block_m, block_n, next_k, M, ldsA, ldsB);
+                } else {
+                    load_ab_tile_64x64_impl<false>(next, A, B, A_i32_stride,
+                        B_i32_stride, block_m, block_n, next_k, M, ldsA, ldsB);
+                }
             }
 #pragma unroll
             for (int kk = 0; kk < BK; kk += 16) {
@@ -577,10 +617,19 @@ extern "C" void r9700_fp8_block_scaled_gemm_fp8_prefill_launcher(
     int B_i32_stride = static_cast<int>(B_stride0 / 4);
     dim3 block(THREADS);
     dim3 grid((N + CTA_N - 1) / CTA_N, (M + CTA_M - 1) / CTA_M);
-    hipLaunchKernelGGL((fp8_block_scaled_gemm64_kernel), dim3(grid), dim3(block),
-        0, stream, A, B, A_scales, B_scales, C, C_dtype, M, N, K,
-        a_group_m, a_group_k, b_group_n, b_group_k, As_stride0, As_stride1,
-        Bs_stride0, Bs_stride1, A_i32_stride, B_i32_stride);
+    // Aligned M uses the unguarded template (identical to the original kernel);
+    // only ragged M pays the row-bounds check on its final m-tile.
+    if (M % CTA_M == 0) {
+        hipLaunchKernelGGL((fp8_block_scaled_gemm64_kernel<false>), dim3(grid),
+            dim3(block), 0, stream, A, B, A_scales, B_scales, C, C_dtype, M, N, K,
+            a_group_m, a_group_k, b_group_n, b_group_k, As_stride0, As_stride1,
+            Bs_stride0, Bs_stride1, A_i32_stride, B_i32_stride);
+    } else {
+        hipLaunchKernelGGL((fp8_block_scaled_gemm64_kernel<true>), dim3(grid),
+            dim3(block), 0, stream, A, B, A_scales, B_scales, C, C_dtype, M, N, K,
+            a_group_m, a_group_k, b_group_n, b_group_k, As_stride0, As_stride1,
+            Bs_stride0, Bs_stride1, A_i32_stride, B_i32_stride);
+    }
 }
 
 

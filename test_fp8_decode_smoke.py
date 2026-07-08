@@ -31,6 +31,9 @@ FP8_DTYPE = current_platform.fp8_dtype()
 # Per-GPU (TP=2) weight shapes for Qwen3.6-27B-FP8.
 SHAPES = [(8192, 5120), (5120, 3072), (17408, 5120), (5120, 8704), (7168, 5120)]
 DECODE_M = [1, 8, 21, 32]
+# Prefill M values, deliberately including ragged (M % 64 != 0) cases that must
+# now run natively instead of falling back to Triton.
+PREFILL_M = [33, 64, 100, 128, 570, 2000, 2048]
 
 # The fused kernel may not exceed the split path by more than this factor.
 # It should be well under 1.0; 1.10 leaves room for clock jitter.
@@ -182,3 +185,30 @@ def test_fused_not_slower_than_split(M, N, K):
         f"W({N},{K}) M={M}: fused={t_fused:.1f}us is {ratio:.2f}x the split path "
         f"({t_split:.1f}us) -- the fusion is a pessimization"
     )
+
+
+@pytest.mark.parametrize("N,K", SHAPES, ids=lambda v: str(v))
+@pytest.mark.parametrize("M", PREFILL_M)
+def test_prefill_gemm_matches_reference(M, N, K):
+    """The prefill GEMM must match a dequantized reference for any M, including
+    ragged M % 64 != 0 that previously fell back to Triton. Guards the OOB-safe
+    load added for the ragged final m-tile."""
+    ops = torch.ops.r9700_fp8
+    a, b, bs = _make(M, N, K)
+    s0, s1 = b.stride(0), b.stride(1)
+    ref = _reference(a, b, bs)
+
+    quant = QuantFP8(static=False, group_shape=GroupShape(1, BLOCK), use_ue8m0=False)
+    q, qs = quant(a)
+    out = torch.empty(M, N, device="cuda", dtype=torch.bfloat16)
+    # M > 32 selects the prefill kernel.
+    ops.block_scaled_gemm_fp8_prefill(
+        q, b, qs, bs, out, M, N, K, 1, BLOCK, BLOCK, BLOCK, s0, s1
+    )
+    err = _rel_rms(out.float(), ref)
+    assert err < REL_RMS_CAP, f"W({N},{K}) M={M}: prefill rel_rms={err:.4f}"
+
+    # The rows past M in the final tile must not corrupt valid rows: re-run with a
+    # poisoned buffer beyond M is implicit (fresh alloc each call); also check the
+    # supports predicate now accepts ragged M.
+    assert ops.supports_block_scaled_gemm_fp8_prefill(M, N, K, 1, BLOCK, BLOCK, BLOCK)
