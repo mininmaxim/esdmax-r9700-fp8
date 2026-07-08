@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# Start the vLLM OpenAI server for Qwen3.6-27B-FP8 on 2x AMD R9700 (gfx1201)
+# with the ESDMAX FP8 kernels. Verified ~26.5 tok/s decode, single stream.
+#
+# Usage:
+#   ./start_vllm.sh                 # run with defaults
+#   PORT=8001 ./start_vllm.sh       # override any KNOB below via env
+#   ./start_vllm.sh --max-model-len 4096   # extra args are appended to vllm serve
+#
+# Overridable knobs (env):
+#   MODEL, PORT, TP, MAX_MODEL_LEN, MAX_NUM_SEQS, GPU_MEM_UTIL, KERNEL_DIR, VENV
+set -euo pipefail
+
+# ---- knobs -----------------------------------------------------------------
+MODEL="${MODEL:-Qwen/Qwen3.6-27B-FP8}"
+PORT="${PORT:-8000}"
+TP="${TP:-2}"
+MAX_MODEL_LEN="${MAX_MODEL_LEN:-2048}"
+MAX_NUM_SEQS="${MAX_NUM_SEQS:-8}"
+GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.92}"
+KERNEL_DIR="${KERNEL_DIR:-/opt/ai/tests/kernels/gfx1201}"
+VENV="${VENV:-/opt/ai/pvenv}"
+
+PY="$VENV/bin/python3"
+[ -x "$PY" ] || { echo "error: python not found at $PY (set VENV=...)" >&2; exit 1; }
+[ -d "$KERNEL_DIR" ] || { echo "error: kernel dir not found: $KERNEL_DIR" >&2; exit 1; }
+if ! ls "$KERNEL_DIR"/r9700_fp8_gfx1201*.so >/dev/null 2>&1; then
+    echo "error: no built kernel (.so) in $KERNEL_DIR." >&2
+    echo "       build it: (cd $KERNEL_DIR && $PY setup.py build_ext --inplace)" >&2
+    exit 1
+fi
+
+# ---- device / ROCm ---------------------------------------------------------
+export HIP_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES:-0,1}"
+export ROCR_VISIBLE_DEVICES="${ROCR_VISIBLE_DEVICES:-0,1}"
+export GPU_MAX_HW_QUEUES=1        # serialize HW queues (deadlock avoidance)
+export NCCL_PROTO=Simple          # avoids the TP all-reduce deadlock on this box
+
+# Zero-risk ROCm launch/load tweaks. Measured to NOT change decode throughput
+# here (the decode path is a captured cudagraph, so there is no per-op launch
+# left to accelerate), but they help prefill / uncaptured ops and model load,
+# with no downside. Do NOT add PYTORCH_TUNABLEOP or HSA_OVERRIDE_GFX_VERSION --
+# see notes at the bottom of this file.
+export HIP_FORCE_DEV_KERNARG="${HIP_FORCE_DEV_KERNARG:-1}"
+export SAFETENSORS_FAST_GPU="${SAFETENSORS_FAST_GPU:-1}"
+
+# ---- AITER: keep unified attention OFF -------------------------------------
+# gfx1201's AITER unified-attention Triton kernel needs 66048 B LDS vs the
+# 65536 B hardware limit at head_dim=256; it survives eager but crashes under
+# cudagraph capture. Measured to cost nothing at decode, so leave it off.
+export VLLM_ROCM_USE_AITER=1
+export VLLM_ROCM_USE_AITER_UNIFIED_ATTENTION=0
+export VLLM_USE_AITER_SAMPLER=0
+export VLLM_ROCM_USE_SIMPLE_DEADLOCK_AVOIDANCE=1
+unset  VLLM_ROCM_USE_AITER_DEADLOCK_AVOIDANCE 2>/dev/null || true
+export VLLM_ROCM_USE_AITER_LINEAR=0
+export VLLM_ROCM_USE_AITER_MOE=0
+export VLLM_ROCM_USE_AITER_MHA=0
+export VLLM_ROCM_USE_AITER_MLA=0
+export VLLM_ROCM_USE_AITER_FP8BMM=0
+export VLLM_ROCM_USE_AITER_FP4BMM=0
+export VLLM_ROCM_USE_AITER_TRITON_GEMM=0
+export VLLM_ROCM_USE_AITER_RMSNORM=0
+export VLLM_ROCM_SHUFFLE_KV_CACHE_LAYOUT=0
+
+# ---- ESDMAX FP8 kernels ----------------------------------------------------
+export VLLM_ROCM_USE_ESDMAX_FP8_GEMM=1
+export ESDMAX_FP8_KERNEL_DIR="$KERNEL_DIR"
+export ESDMAX_FP8_FUSED_QUANT="${ESDMAX_FP8_FUSED_QUANT:-1}"  # fused quant+GEMM decode
+# ESDMAX_FP8_XBLOCKS (default 32) and ESDMAX_FP8_SPLITK_WGS (default 256) are the
+# GEMM occupancy knobs; leave unset to use the tuned defaults baked into the .so.
+export ESDMAX_FP8_DEBUG=0
+export ESDMAX_FP8_SYNC_DEBUG=0
+export ESDMAX_PROFILE=0
+
+echo "starting vLLM: model=$MODEL port=$PORT tp=$TP max_len=$MAX_MODEL_LEN kernels=$KERNEL_DIR"
+
+# -cc.mode=none: skip Dynamo (the extension is not fully compile-traceable yet).
+# FULL_DECODE_ONLY: capture the decode path as a cudagraph (worth ~1.33x); the
+#   --max-num-seqs cap keeps captured batches on the native decode path (M<=32).
+exec "$PY" -m vllm.entrypoints.openai.api_server \
+    --model "$MODEL" \
+    --port "$PORT" \
+    --tensor-parallel-size "$TP" \
+    --max-model-len "$MAX_MODEL_LEN" \
+    --max-num-seqs "$MAX_NUM_SEQS" \
+    --gpu-memory-utilization "$GPU_MEM_UTIL" \
+    -cc.mode=none \
+    -cc.cudagraph_mode=FULL_DECODE_ONLY \
+    "$@"
+
+# ---------------------------------------------------------------------------
+# RDNA4 / gfx1201 tweaks intentionally NOT set here, and why:
+#
+#   PYTORCH_TUNABLEOP_ENABLED=1 -- community guides push this for RDNA4, but it
+#     tunes torch/hipBLAS GEMMs. Our decode linear path is entirely ESDMAX
+#     custom kernels, which bypass hipBLAS, so TunableOp has almost nothing to
+#     tune here. It also adds large startup tuning cost and allocates during
+#     capture, which risks the decode cudagraph. The reason others need it --
+#     the silent FP8->FP32 fallback on gfx1201 -- is exactly what the ESDMAX
+#     kernels already fix.
+#
+#   HSA_OVERRIDE_GFX_VERSION=12.0.1 -- forces ROCm to treat the card as gfx1201
+#     when it is not natively detected. This ROCm (7.2) detects the R9700
+#     natively; overriding it can BREAK the ESDMAX is_gfx1201_r9700() gate and
+#     silently drop us to the Triton fallback. Leave unset.
+#
+#   NCCL_MIN_NCHANNELS=112 -- an MI300X/MI325X recommendation. Our TP=2
+#     all-reduces are ~10 KB and already only ~3 ms/token; more channels do not
+#     help two GPUs and can hurt under NCCL_PROTO=Simple.
+#
+#   TORCH_BLAS_PREFER_HIPBLASLT=1 -- harmless but measured neutral, same reason
+#     as TunableOp (we bypass BLAS in the hot path). Add it if you later run a
+#     non-ESDMAX / BLAS-heavy config.
+# ---------------------------------------------------------------------------
