@@ -18,7 +18,12 @@ set -euo pipefail
 MODEL="${MODEL:-Qwen/Qwen3.6-27B-FP8}"
 PORT="${PORT:-8000}"
 TP="${TP:-2}"
-MAX_MODEL_LEN="${MAX_MODEL_LEN:-2048}"
+# Model's full context (256K). vLLM allocates KV cache on demand per actual
+# sequence length, so a large cap costs nothing for short requests -- they still
+# batch normally (verified: 4 concurrent short reqs = 150 tok/s at this setting).
+# The box fits it (366k-token KV cache, 1.4x concurrency at full length). Lower it
+# if your GPUs have less memory and vLLM reports the max seq len exceeds the cache.
+MAX_MODEL_LEN="${MAX_MODEL_LEN:-262144}"
 MAX_NUM_SEQS="${MAX_NUM_SEQS:-8}"
 # MTP multi-token prediction: draft this many tokens/step. The checkpoint ships
 # one MTP layer; k=3 measured best single-stream (55 tok/s, ~98% acceptance).
