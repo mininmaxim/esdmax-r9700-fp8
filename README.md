@@ -98,47 +98,54 @@ N=17408 moved efficiency by <1% (46.5% -> 50.3%). Capping `grid.x` and having
 each workgroup walk several N tiles sequentially took it 47% -> 72%.
 21.2 -> 26.5 tok/s.
 
-Roofline efficiency per shape, cold-DRAM, at the shipped **shape-derived** cap
-(see Tuning), with the old constant `XBLOCKS=32` and the intermediate constant
-`=10` for comparison. All five decode shapes, weighted by invocations per token:
+Roofline efficiency per shape, cold-DRAM, at the shipped **per-shape** cap, with
+the old constant `XBLOCKS=32` and the intermediate constant `=10` for comparison.
+All five decode shapes, weighted by invocations per token:
 
 | W(N,K) | ×/tok | ntiles_n | eff @32 | eff @10 | **shipped** | cap |
 | --- | --- | --- | --- | --- | --- | --- |
 | (17408, 5120) `gate_up_proj` | 64 | 136 | 71% | 91% | **91%** | 10 |
-| (8192, 5120) `gdn_in_proj` | 48 | 64 | 70% | 79% | **78%** | 10 |
-| (7168, 5120) `attn_qkv` | 16 | 56 | 66% | 80% | **80%** | 10 |
+| (8192, 5120) `gdn_in_proj` | 48 | 64 | 70% | 79% | **79%** | 10 |
+| (7168, 5120) `attn_qkv` | 16 | 56 | 66% | 80% | **80%** | 8 |
 | (5120, 8704) `down_proj` | 64 | 40 | 78% | 84% | **86%** | 14 |
 | (5120, 3072) `out_proj` | 64 | 40 | 62% | 55% | **63%** | 14 |
 
 Per-token GEMM (weighted over all five shapes, cold-DRAM): **29.3 ms (const 32)
-→ 25.4 (const 10) → 24.9 (shape-derived)**, i.e. 34.2 → 40.2 tok/s GEMM-only.
+→ 25.4 (const 10) → 24.9 (per-shape)**, i.e. 34.2 → 40.2 tok/s GEMM-only.
 `gate_up` is ~169 µs, beating vLLM's Triton block-scaled fallback (~185 µs).
 
-**Why the cap is shape-derived, not constant.** The physical quantity is `grid.x`
-— distinct row-groups streaming from DRAM at once. A single cap cannot suit every
-shape: the `K=5120` shapes peak at `grid.x ≈ 10`, but the two `ntiles_n=40` shapes
-(`down_proj`/`out_proj`) have too few tiles to fill the machine at cap 10 and peak
-~12% faster at `grid.x ≈ 14`. A constant `=10` left `out_proj` ~12% *slower* than
-`=32` (49 vs 43 µs); a constant `=14` wrecked `gate_up` (199 vs 168 µs). So the
-default caps at 10 but raises to 14 when `ntiles_n ≤ 44` — each shape lands on its
-own optimum, no regressions. This recovers the last ~2% (25.4 → 24.9 ms/token)
-that no single constant could.
+**Why the cap is per-shape, not constant.** The physical quantity is `grid.x` —
+distinct row-groups streaming from DRAM at once. A single cap cannot suit every
+shape: the `K=5120` shapes peak at `grid.x ≈ 8-10`, but the two `ntiles_n=40`
+shapes (`down_proj`/`out_proj`) have too few tiles to fill the machine at cap 10
+and peak ~12% faster at `grid.x ≈ 14`. A constant `=10` left `out_proj` ~12%
+*slower* than `=32` (49 vs 43 µs); a constant `=14` wrecked `gate_up` (199 vs 168
+µs). So each of the model's five weights gets its own measured-optimal cap. This
+recovers the last ~2% (25.4 → 24.9 ms/token) that no single constant could.
+
+**Where the table lives.** The per-shape cap is a hardcoded `(N,K) -> cap` table
+in the *Python* backend (`_ESDMAX_XBLOCKS` in vLLM's `esdmax.py`), resolved once
+per layer at construction and passed into the fused decode op as the `xblocks`
+argument. The kernel itself holds no table — it just consumes the cap (`0` =
+fall back to 10). This keeps the config (one model, one card) in Python where it
+is trivial to edit, off the decode hot path.
 
 Note: this is a **per-op** win. End-to-end single-stream decode does *not* move
 (the captured decode already saturates DRAM across overlapping kernels), so this
-~2% is below the end-to-end noise floor. It is a strictly-not-worse, config-free
-default; the real end-to-end levers are torch.compile, MTP, and batching — not the
-per-kernel grid.
+~2% is below the end-to-end noise floor. It is a strictly-not-worse default; the
+real end-to-end levers are torch.compile, MTP, and batching — not the per-kernel
+grid.
 
 ## Tuning
 
-- `ESDMAX_FP8_XBLOCKS` — cap on `grid.x` for the M<=16 kernel. Each workgroup walks
-  `ceil(ntiles_n / cap)` N tiles. Fewer distinct `blockIdx.x` means fewer concurrent
-  DRAM row-streams; split-K refills the machine. **Unset (the default) uses a
-  shape-derived cap**: 14 when `ntiles_n ≤ 44`, else 10 (see the section above for
-  why no single constant suffices). Setting it forces that constant for *every*
-  shape, which is what the sweep/tuning harness relies on; uncapped (=136) gives
-  21.2 tok/s.
+- Per-shape cap (the `xblocks` op argument) — cap on `grid.x` for the M<=16 kernel.
+  Each workgroup walks `ceil(ntiles_n / cap)` N tiles. Fewer distinct `blockIdx.x`
+  means fewer concurrent DRAM row-streams; split-K refills the machine. In vLLM the
+  cap comes per-shape from the `_ESDMAX_XBLOCKS` table in `esdmax.py` (see above).
+- `ESDMAX_FP8_XBLOCKS` env — forces a single constant cap for *every* shape,
+  overriding the per-shape default only when the op is called with `xblocks=0`
+  (as the bench/sweep harness does). This is what the tuning sweep relies on;
+  uncapped (=136) gives 21.2 tok/s. Precedence: op `xblocks` arg > this env > 10.
 - `ESDMAX_FP8_SPLITK_WGS` (default 256) — target resident workgroups used to pick
   the split count. With `grid.x` capped, split-K is what refills the machine.
 
@@ -173,8 +180,11 @@ remove that rotation.
 torch.ops.r9700_fp8.gemm_fp8(A, B, M, N, K) -> C
 torch.ops.r9700_fp8.block_scaled_gemm_fp8(A, B, As, Bs, C, ...) -> C          # M<=32
 torch.ops.r9700_fp8.block_scaled_gemm_fp8_prefill(A, B, As, Bs, C, ...) -> C  # M>32, M%64==0
-torch.ops.r9700_fp8.block_scaled_quant_gemm_fp8(A, B, Bs, C, ...) -> C        # fused, M<=32
+torch.ops.r9700_fp8.block_scaled_quant_gemm_fp8(A, B, Bs, C, ..., xblocks=0) -> C  # fused, M<=32
 ```
 
 `B` is `[N, K]` row-major (padded rows allowed). `Bs` is `[N/128, K/128]` fp32.
-For the fused op, `A` is bf16/fp16 `[M, K]` and is quantized in-kernel.
+For the fused op, `A` is bf16/fp16 `[M, K]` and is quantized in-kernel. The
+trailing `xblocks` arg is the per-shape `grid.x` cap (default `0` = internal
+fallback of 10); the vLLM backend passes the value from its `_ESDMAX_XBLOCKS`
+table.

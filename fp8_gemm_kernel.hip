@@ -1055,34 +1055,26 @@ static int decode16_xblocks_cap_env() {
     return cached;
 }
 
-// Shape-derived cap on grid.x for the M<=16 kernel. The physical quantity that
-// matters is grid.x itself -- distinct row-groups (blockIdx.x * CTA_N rows)
-// streaming from DRAM concurrently. Too many => row-stream thrash; too few =>
-// not enough waves to hide latency, and split-K cannot add distinct blockIdx.x.
-// Cold-DRAM sweep over the Qwen3.6-27B TP=2 decode shapes:
-//   - K=5120 shapes (attn_qkv/gdn_in/gate_up, ntiles_n 56..136) peak at grid.x
-//     ~= 8-10; capping at 10 lands all three there.
-//   - the ntiles_n=40 shapes (down_proj/out_proj) have too few tiles to fill the
-//     machine at cap 10 (starved) and peak ~12% faster at grid.x ~= 14.
-// So default to 10, but raise the cap for shapes with few N tiles. The threshold
-// sits between the measured ntiles_n=40 and 56 shapes; unseen shapes degrade to
-// the robust cap of 10 above it. Re-tuned after the hoisted-scales / continuous-K
-// rework (constant cap 10 gave 25.4 ms/token weighted GEMM vs 29.3 at 32).
-static int decode16_xblocks_default_cap(int ntiles_n) {
-    return ntiles_n <= 44 ? 14 : 10;
-}
-
-static inline int decode16_xblocks(int N) {
+// grid.x cap for the M<=16 kernel. The physical quantity is grid.x itself --
+// distinct row-groups (blockIdx.x * CTA_N rows) streaming from DRAM at once: too
+// many thrash the DRAM row-streams, too few starve the machine of waves (and
+// split-K cannot add distinct blockIdx.x). No single constant suits every shape,
+// so the caller passes a per-shape cap (`cap_arg`); the per-shape table lives in
+// the Python backend (one model, one card, by design). Precedence:
+//   cap_arg > 0        -> use it (the per-shape value from Python)
+//   ESDMAX_FP8_XBLOCKS -> forces a constant for the sweep/tuning harness
+//   otherwise          -> 10 (robust fallback)
+static inline int decode16_xblocks(int N, int cap_arg) {
     int ntiles_n = (N + DECODE16_CTA_N - 1) / DECODE16_CTA_N;
     int env = decode16_xblocks_cap_env();
-    int cap = env ? env : decode16_xblocks_default_cap(ntiles_n);
+    int cap = cap_arg > 0 ? cap_arg : (env ? env : 10);
     if (ntiles_n <= cap) return ntiles_n;
     int tiles_per_wg = (ntiles_n + cap - 1) / cap;
     return (ntiles_n + tiles_per_wg - 1) / tiles_per_wg;
 }
 
-static inline int splitk_groups_per_split(int N, int K, int a_group_k) {
-    int grid_x = decode16_xblocks(N);
+static inline int splitk_groups_per_split(int N, int K, int a_group_k, int cap) {
+    int grid_x = decode16_xblocks(N, cap);
     int kg_total = (K + a_group_k - 1) / a_group_k;
     int want = (splitk_target_wgs() + grid_x - 1) / grid_x;
     if (want < 1) want = 1;
@@ -1096,10 +1088,11 @@ static inline int splitk_groups_per_split(int N, int K, int a_group_k) {
 // Actual number of splits, recomputed from groups_per_split so that every split
 // has at least one k-group -- otherwise its partial slice is never written and
 // the reduce would sum uninitialized memory.
-extern "C" int r9700_fp8_decode_splitk(int M, int N, int K, int a_group_k) {
+extern "C" int r9700_fp8_decode_splitk(int M, int N, int K, int a_group_k,
+                                       int xblocks) {
     if (M > 16 || a_group_k <= 0) return 1;
     int kg_total = (K + a_group_k - 1) / a_group_k;
-    int per = splitk_groups_per_split(N, K, a_group_k);
+    int per = splitk_groups_per_split(N, K, a_group_k, xblocks);
     if (per <= 0) return 1;
     return (kg_total + per - 1) / per;
 }
@@ -1157,16 +1150,16 @@ extern "C" void r9700_fp8_block_scaled_quant_gemm_fp8_launcher(
     int b_group_n, int b_group_k,
     int64_t B_stride0, int64_t B_stride1,
     int64_t Bs_stride0, int64_t Bs_stride1,
-    float *partials, int splits,
+    float *partials, int splits, int xblocks,
     hipStream_t stream) {
     const int *B = reinterpret_cast<const int *>(B_bytes);
     int B_i32_stride = static_cast<int>(B_stride0 / 4);
     int ntiles_n = (N + DECODE16_CTA_N - 1) / DECODE16_CTA_N;
     if (M <= 16 && splits > 1 && partials != nullptr) {
         int kg_total = (K + a_group_k - 1) / a_group_k;
-        int per = splitk_groups_per_split(N, K, a_group_k);
+        int per = splitk_groups_per_split(N, K, a_group_k, xblocks);
         dim3 block(DECODE_THREADS);
-        dim3 grid(decode16_xblocks(N), splits);
+        dim3 grid(decode16_xblocks(N, xblocks), splits);
         hipLaunchKernelGGL((fp8_block_scaled_quant_gemm_m16_splitk_kernel),
             dim3(grid), dim3(block), 0, stream, A, A_dtype, B, B_scales,
             partials, M, N, K, a_group_k, b_group_n, Bs_stride0, Bs_stride1,
@@ -1176,7 +1169,7 @@ extern "C" void r9700_fp8_block_scaled_quant_gemm_fp8_launcher(
             dim3(256), 0, stream, partials, C, C_dtype, MN, splits);
     } else if (M <= 16) {
         dim3 block(DECODE_THREADS);
-        dim3 grid(decode16_xblocks(N));
+        dim3 grid(decode16_xblocks(N, xblocks));
         hipLaunchKernelGGL((fp8_block_scaled_quant_gemm_m16_kernel), dim3(grid),
             dim3(block), 0, stream, A, A_dtype, B, B_scales, C, C_dtype,
             M, N, K, a_group_k, b_group_n, Bs_stride0, Bs_stride1,

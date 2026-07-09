@@ -38,10 +38,11 @@ extern "C" void r9700_fp8_block_scaled_quant_gemm_fp8_launcher(
     int b_group_n, int b_group_k,
     int64_t B_stride0, int64_t B_stride1,
     int64_t Bs_stride0, int64_t Bs_stride1,
-    float *partials, int splits,
+    float *partials, int splits, int xblocks,
     hipStream_t stream);
 
-extern "C" int r9700_fp8_decode_splitk(int M, int N, int K, int a_group_k);
+extern "C" int r9700_fp8_decode_splitk(int M, int N, int K, int a_group_k,
+                                       int xblocks);
 
 extern "C" void r9700_fp8_block_scaled_gemm_fp8_prefill_launcher(
     const void *A_bytes,
@@ -297,7 +298,8 @@ void block_scaled_quant_gemm_fp8(torch::Tensor A,
                                           int64_t M, int64_t N, int64_t K,
                                           int64_t a_group_m, int64_t a_group_k,
                                           int64_t b_group_n, int64_t b_group_k,
-                                          int64_t B_stride0, int64_t B_stride1) {
+                                          int64_t B_stride0, int64_t B_stride1,
+                                          int64_t xblocks) {
     TORCH_CHECK(M > 0 && M <= 32,
                 "block_scaled_quant_gemm_fp8 prototype supports decode M<=32 only");
     TORCH_CHECK(N > 0 && K > 0, "N and K must be positive");
@@ -335,7 +337,8 @@ void block_scaled_quant_gemm_fp8(torch::Tensor A,
     // caching allocator, so it is cheap and cudagraph-capture safe.
     int splits = r9700_fp8_decode_splitk(static_cast<int>(M), static_cast<int>(N),
                                          static_cast<int>(K),
-                                         static_cast<int>(a_group_k));
+                                         static_cast<int>(a_group_k),
+                                         static_cast<int>(xblocks));
     torch::Tensor partials;
     float *pptr = nullptr;
     if (splits > 1) {
@@ -350,7 +353,8 @@ void block_scaled_quant_gemm_fp8(torch::Tensor A,
         static_cast<int>(N), static_cast<int>(K), static_cast<int>(a_group_m),
         static_cast<int>(a_group_k), static_cast<int>(b_group_n),
         static_cast<int>(b_group_k), B_stride0, B_stride1,
-        B_scales.stride(0), B_scales.stride(1), pptr, splits, stream);
+        B_scales.stride(0), B_scales.stride(1), pptr, splits,
+        static_cast<int>(xblocks), stream);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -452,7 +456,7 @@ TORCH_LIBRARY(r9700_fp8, m) {
     m.def("gemm_fp8(Tensor A, Tensor B, int M, int N, int K) -> Tensor");
     m.def("block_scaled_gemm_fp8(Tensor A, Tensor B, Tensor A_scales, Tensor B_scales, Tensor(a!) C, int M, int N, int K, int a_group_m, int a_group_k, int b_group_n, int b_group_k, int B_stride0, int B_stride1) -> ()");
     m.def("block_scaled_gemm_fp8_prefill(Tensor A, Tensor B, Tensor A_scales, Tensor B_scales, Tensor(a!) C, int M, int N, int K, int a_group_m, int a_group_k, int b_group_n, int b_group_k, int B_stride0, int B_stride1) -> ()");
-    m.def("block_scaled_quant_gemm_fp8(Tensor A, Tensor B, Tensor B_scales, Tensor(a!) C, int M, int N, int K, int a_group_m, int a_group_k, int b_group_n, int b_group_k, int B_stride0, int B_stride1) -> ()");
+    m.def("block_scaled_quant_gemm_fp8(Tensor A, Tensor B, Tensor B_scales, Tensor(a!) C, int M, int N, int K, int a_group_m, int a_group_k, int b_group_n, int b_group_k, int B_stride0, int B_stride1, int xblocks=0) -> ()");
     m.def("supports_block_scaled_gemm_fp8(int M, int N, int K, int a_group_m, int a_group_k, int b_group_n, int b_group_k) -> bool");
     m.def("supports_block_scaled_gemm_fp8_prefill(int M, int N, int K, int a_group_m, int a_group_k, int b_group_n, int b_group_k) -> bool");
     m.def("supports_block_scaled_quant_gemm_fp8(int M, int N, int K, int a_group_m, int a_group_k, int b_group_n, int b_group_k) -> bool");
