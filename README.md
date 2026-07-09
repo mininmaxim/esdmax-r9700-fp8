@@ -98,20 +98,32 @@ N=17408 moved efficiency by <1% (46.5% -> 50.3%). Capping `grid.x` and having
 each workgroup walk several N tiles sequentially took it 47% -> 72%.
 21.2 -> 26.5 tok/s.
 
-Roofline efficiency per shape, cold-DRAM, at the shipped defaults:
+Roofline efficiency per shape, cold-DRAM, at the shipped defaults (`XBLOCKS=10`),
+with the old `XBLOCKS=32` for comparison:
 
-| W(N,K) | ntiles_n | efficiency |
-| --- | --- | --- |
-| (5120, 8704) `down_proj` | 40 | 78% |
-| (5120, 3072) `out_proj` | 40 | 62% |
-| (7168, 5120) `attn_qkv` | 56 | 66% |
-| (8192, 5120) `gdn_in_proj` | 64 | 68% |
-| (17408, 5120) `gate_up_proj` | 136 | 72% |
+| W(N,K) | ntiles_n | eff @32 | eff @10 |
+| --- | --- | --- | --- |
+| (5120, 8704) `down_proj` | 40 | 78% | 86% |
+| (7168, 5120) `attn_qkv` | 56 | 65% | 82% |
+| (8192, 5120) `gdn_in_proj` | 64 | 68% | 73% |
+| (17408, 5120) `gate_up_proj` | 136 | 72% | 92% |
+
+Per-token GEMM (all five decode shapes, cold-DRAM): **29.5 ms → 25.5 ms**
+(33.9 → 39.2 tok/s GEMM-only). `gate_up` at `XBLOCKS=10` is ~165 µs, beating
+vLLM's Triton block-scaled fallback (~185 µs) on the same shape.
+
+Note: this is a **per-op** win. End-to-end single-stream decode does *not* move
+(the captured decode already saturates DRAM across overlapping kernels), but the
+retune is strictly not-worse and a cleaner default. The end-to-end levers are
+torch.compile, MTP, and batching — not the per-kernel grid.
 
 ## Tuning
 
-- `ESDMAX_FP8_XBLOCKS` (default 32) — cap on `grid.x` for the M<=16 kernel. Each
-  workgroup walks `ceil(ntiles_n / cap)` N tiles. Uncapped (=136) gives 21.2 tok/s.
+- `ESDMAX_FP8_XBLOCKS` (default 10) — cap on `grid.x` for the M<=16 kernel. Each
+  workgroup walks `ceil(ntiles_n / cap)` N tiles. Fewer distinct `blockIdx.x` means
+  fewer concurrent DRAM row-streams; split-K refills the machine. Retuned from 32
+  after the hoisted-scales rework (29.5 → 25.5 ms/token GEMM); uncapped (=136)
+  gives 21.2 tok/s.
 - `ESDMAX_FP8_SPLITK_WGS` (default 256) — target resident workgroups used to pick
   the split count. With `grid.x` capped, split-K is what refills the machine.
 
@@ -134,9 +146,11 @@ remove that rotation.
   has no FP8 WMMA at all, using integer dot products.)
 - `supports_block_scaled_gemm_fp8_prefill` requires `M % 64 == 0`; other prefill
   chunk sizes silently fall back to vLLM's Triton kernel.
-- The bool-returning `supports_*` ops cannot be traced by Dynamo, and the GEMM
-  ops have no `Meta`/fake impl, so vLLM must run with `-cc.mode=none`. Decode
-  cudagraphs still work.
+- torch.compile now works: the vLLM backend wraps the M-dependent dispatch in an
+  opaque custom op (`esdmax::block_scaled_apply`) with a `register_fake`, so Dynamo
+  no longer specializes the token dim. The GEMM ops still carry fake impls for
+  meta tracing. `COMPILE=1` is the default in `start_vllm.sh`; `-cc.mode=none`
+  remains as the `COMPILE=0` fallback.
 
 ## Op surface
 

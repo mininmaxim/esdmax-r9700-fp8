@@ -1046,7 +1046,13 @@ static int decode16_xblocks_cap() {
     static int cached = -1;
     if (cached < 0) {
         const char *s = getenv("ESDMAX_FP8_XBLOCKS");
-        int t = s ? atoi(s) : 32;   // 26.5 tok/s; 40 -> 26.2, uncapped -> 21.2
+        // Cap grid.x low and let split-K refill the machine. Fewer distinct
+        // blockIdx.x => fewer concurrent DRAM row-streams => higher bandwidth
+        // efficiency on every decode shape. Re-tuned after the hoisted-scales /
+        // continuous-K rework: 10 gives per-token GEMM 25.6 ms (39.1 tps
+        // GEMM-only) vs 29.5 ms (33.9) at the old default of 32. Every shape
+        // improves; gate_up 214->203->165 us, beating the Triton fallback.
+        int t = s ? atoi(s) : 10;
         cached = t < 1 ? 1 : t;
     }
     return cached;
