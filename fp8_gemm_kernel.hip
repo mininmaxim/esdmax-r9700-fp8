@@ -1042,25 +1042,40 @@ static constexpr int SPLITK_MAX = 8;
 // measured 81% at 5120 rows, 69% at 8192, 47% at 16384. Split-K adds workgroups
 // but not distinct blockIdx.x, so it cannot fix this. Capping grid.x and having
 // each workgroup walk several N tiles sequentially does.
-static int decode16_xblocks_cap() {
-    static int cached = -1;
-    if (cached < 0) {
+// Explicit override via ESDMAX_FP8_XBLOCKS, or 0 when unset (=> shape-derived
+// default below). An explicit value forces a single constant for every shape,
+// which is what the XBLOCKS sweep/tuning harness relies on.
+static int decode16_xblocks_cap_env() {
+    static int cached = -2;
+    if (cached == -2) {
         const char *s = getenv("ESDMAX_FP8_XBLOCKS");
-        // Cap grid.x low and let split-K refill the machine. Fewer distinct
-        // blockIdx.x => fewer concurrent DRAM row-streams => higher bandwidth
-        // efficiency on every decode shape. Re-tuned after the hoisted-scales /
-        // continuous-K rework: 10 gives per-token GEMM 25.6 ms (39.1 tps
-        // GEMM-only) vs 29.5 ms (33.9) at the old default of 32. Every shape
-        // improves; gate_up 214->203->165 us, beating the Triton fallback.
-        int t = s ? atoi(s) : 10;
-        cached = t < 1 ? 1 : t;
+        int t = s ? atoi(s) : 0;
+        cached = (s && t < 1) ? 1 : t;
     }
     return cached;
 }
 
+// Shape-derived cap on grid.x for the M<=16 kernel. The physical quantity that
+// matters is grid.x itself -- distinct row-groups (blockIdx.x * CTA_N rows)
+// streaming from DRAM concurrently. Too many => row-stream thrash; too few =>
+// not enough waves to hide latency, and split-K cannot add distinct blockIdx.x.
+// Cold-DRAM sweep over the Qwen3.6-27B TP=2 decode shapes:
+//   - K=5120 shapes (attn_qkv/gdn_in/gate_up, ntiles_n 56..136) peak at grid.x
+//     ~= 8-10; capping at 10 lands all three there.
+//   - the ntiles_n=40 shapes (down_proj/out_proj) have too few tiles to fill the
+//     machine at cap 10 (starved) and peak ~12% faster at grid.x ~= 14.
+// So default to 10, but raise the cap for shapes with few N tiles. The threshold
+// sits between the measured ntiles_n=40 and 56 shapes; unseen shapes degrade to
+// the robust cap of 10 above it. Re-tuned after the hoisted-scales / continuous-K
+// rework (constant cap 10 gave 25.4 ms/token weighted GEMM vs 29.3 at 32).
+static int decode16_xblocks_default_cap(int ntiles_n) {
+    return ntiles_n <= 44 ? 14 : 10;
+}
+
 static inline int decode16_xblocks(int N) {
     int ntiles_n = (N + DECODE16_CTA_N - 1) / DECODE16_CTA_N;
-    int cap = decode16_xblocks_cap();
+    int env = decode16_xblocks_cap_env();
+    int cap = env ? env : decode16_xblocks_default_cap(ntiles_n);
     if (ntiles_n <= cap) return ntiles_n;
     int tiles_per_wg = (ntiles_n + cap - 1) / cap;
     return (ntiles_n + tiles_per_wg - 1) / tiles_per_wg;
