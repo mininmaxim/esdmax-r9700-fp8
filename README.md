@@ -5,6 +5,8 @@ Radeon AI PRO R9700 (gfx1201, RDNA4, 64 CU, ~580 GB/s achievable), used by vLLM
 via `VLLM_ROCM_USE_ESDMAX_FP8_GEMM=1`.
 
 Paired vLLM fork: https://github.com/mininmaxim/vllm (branch `esdmax-r9700-fp8`)
+— see its `ESDMAX_KERNEL_README.md` for the full quick-start and the
+`start_vllm.sh` launcher.
 
 ## Build
 
