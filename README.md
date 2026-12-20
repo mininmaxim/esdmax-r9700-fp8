@@ -252,17 +252,43 @@ Per-rank shapes of Muse Glimmer 1.5 30B at TP=2, one R9700, M=1 (`bench_fq4.py -
 End to end in vLLM (`/opt/ai/vllm-merge/start_muse_glimmer.sh`, TP=2, compiled,
 `bench_vllm.py`, tok/s):
 
-| config | 1 stream | 4 streams | 8 streams |
-|---|---|---|---|
-| INT4 target only (`DRAFT_TOKENS=0`) | 55.4 | 212 | 402 |
-| + DFlash-2 drafter, dequantized W4A16 | 107.7 | 229 | 270 |
-| + DFlash-2 drafter on the integer kernel (default) | 122.0 | 239 | 270 |
+| DFlash-2 draft length (`DRAFT_TOKENS`) | 1 stream | 4 streams | 8 streams | mean accepted |
+|---|---|---|---|---|
+| 0 (target only) | 55.4 | 212 | 402 | - |
+| 3 | 114.0 | 395 | 662 | 2.5 |
+| 5 (default) | 124.0 | 394 | 526 | 2.7 |
+| 7 | 126.3 | 386 | 462 | 2.8 |
+| 10 | 124.6 | 300 | 365 | 2.8 |
+| 15 (the drafter's own setting) | 121.6 | 239 | 272 | 2.9 |
+
+The target verifies `DRAFT_TOKENS + 1` tokens per step and per-position acceptance
+falls off fast (0.63, 0.42, 0.24, 0.18, 0.13, 0.09, ...), so drafts beyond ~5
+tokens are paid for and thrown away. Single-stream step at 15 draft tokens,
+synchronised per stage: target forward 22.1 ms, drafter 4.0, sampling 1.2, host
+1.0; without the drafter the target forward is 17.2 ms. At TP=1 the same forward
+is 25.5 ms against 24.6 ms of pure weight reads, so about 4 ms of the TP=2 step
+is the 104 RCCL all-reduces between the two cards, not kernels.
 
 The drafter is W4A16; `ESDMAX_FQ4_W4A16_ON_INT8=1` (set by the launcher) feeds it
-INT8 activations too so it also runs on this kernel. Acceptance was unchanged
-(mean accepted length 2.7-3.4 either way) and drafts are verified by the target.
-With 8 concurrent streams the 16-token verification makes the drafter a net loss:
-use `DRAFT_TOKENS=0` for throughput.
+INT8 activations too so it also runs on this kernel (107.7 -> 122.0 tok/s at 15
+draft tokens, acceptance unchanged; drafts are verified by the target).
+
+Quality against the BF16 checkpoint, teacher-forced on 7188 tokens of English and
+Russian prose, code and legal text (`/opt/ai/muse-glimmer/quality/ppl.py`):
+
+| variant | perplexity | NLL vs BF16 | top-1 equal to BF16 |
+|---|---|---|---|
+| BF16 | 3.028 | - | - |
+| INT4, this kernel, TP=2 (default) | 3.103 | +0.024 | 93.1% |
+| INT4, this kernel, TP=1 | 3.119 | +0.029 | 92.8% |
+| INT4, float emulation of the same W4A8 recipe | 3.108 | +0.026 | 92.7% |
+| INT4 weights, BF16 activations (W4A16) | 3.076 | +0.016 | 93.7% |
+
+The kernel matches the emulation within noise (+0.002 +- 0.006 nats per token),
+and the gap to BF16 is the format's own (the model card quotes a 2.0% average
+accuracy loss). INT8 activations cost about 0.01 nats on top of the 4-bit
+weights. TP=2 is slightly closer to BF16 than TP=1 because each rank scales its
+own half of a row-parallel input.
 
 Tests: `test_fq4.py` (121 cases against a float64 reference, all M tails, three
 dtypes; also run with `R9700_FQ4_SPLIT=2/4/8`). The GPU divide is not correctly
