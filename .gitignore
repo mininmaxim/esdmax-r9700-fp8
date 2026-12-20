@@ -8,6 +8,9 @@ build/
 
 # torch's BuildExtension regenerates this from fp8_gemm_kernel.hip
 fp8_gemm_kernel_hip.hip
+int4_gemm_kernel_hip.hip
 
 __pycache__/
 .pytest_cache/
+py314*/
+moe_fp8_kernel_hip.hip

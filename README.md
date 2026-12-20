@@ -8,11 +8,27 @@ Paired vLLM fork: https://github.com/mininmaxim/vllm (branch `esdmax-r9700-fp8`)
 — see its `ESDMAX_KERNEL_README.md` for the full quick-start and the
 `start_vllm.sh` launcher.
 
+The same extension also carries (2026-12, ROCm 10.2 / Python 3.14):
+
+- **INT4 W4A8 linear** (`int4_gemm_kernel.hip`, `torch.ops.r9700_int4.*`) for the
+  `fractional_q4` format of Muse Glimmer 1.5 INT4 — see [INT4](#int4-fractional_q4-w4a8).
+- **Fused FP8 MoE experts** (`moe_fp8_kernel.hip`, `torch.ops.r9700_moe.*`) for
+  block-quantized MoE models such as Qwen4-35B-A3B-FP8 — see [MoE](#moe-fused-fp8-experts).
+
 ## Build
 
+Current stack (Python 3.14, torch 2.16+rocm10.2); the production `.so` lives in
+`py314/`, which is what `start_vllm.sh` points `ESDMAX_FP8_KERNEL_DIR` at:
+
 ```bash
-/opt/ai/pvenv/bin/python3 setup.py build_ext --inplace
+export ROCM_PATH="$(/opt/ai/pvenv314/bin/rocm-sdk path --root)" HIP_PATH="$ROCM_PATH" \
+  ROCM_HOME="$ROCM_PATH" PYTORCH_ROCM_ARCH=gfx1201 \
+  PATH="$(/opt/ai/pvenv314/bin/rocm-sdk path --bin):/opt/ai/pvenv314/bin:$PATH"
+python setup.py build_ext --build-lib py314 --build-temp build/temp-py314
 ```
+
+(The commands below predate the move and still say `/opt/ai/pvenv`; use
+`/opt/ai/pvenv314/bin/python` and `ESDMAX_FP8_KERNEL_DIR=$PWD/py314`.)
 
 ## Test
 
@@ -188,3 +204,113 @@ For the fused op, `A` is bf16/fp16 `[M, K]` and is quantized in-kernel. The
 trailing `xblocks` arg is the per-shape `grid.x` cap (default `0` = internal
 fallback of 10); the vLLM backend passes the value from its `_ESDMAX_XBLOCKS`
 table.
+
+## INT4 (`fractional_q4`, W4A8)
+
+Muse Glimmer 1.5 INT4 stores every language-model linear as packed 4-bit codes
+(`weight_packed` uint8 `[N, K/2]`, low nibble = even column) with an fp16 scale
+and an fp16 *fractional zero point* per 256 weights: `w = (q + offset) * scale`.
+The model is trained with dynamic per-token symmetric INT8 activations, so the
+whole product is integer:
+
+```
+y[m,n] = xs[m] * sum_g scale[n,g] * ( sum_{k in g} q[n,k]*xq[m,k] + offset[n,g] * sum_{k in g} xq[m,k] )
+```
+
+- RDNA4 has an integer WMMA, `v_wmma_i32_16x16x32_iu4`; the checkpoint's packed
+  nibbles are exactly its operand layout, so weights are never unpacked. An int8
+  activation is split into two nibble planes (`xq = 16*hi + lo`, `hi` signed,
+  `lo` unsigned): two WMMAs per 32 weights x 16 rows x 16 tokens.
+- Weights are repacked once at load into a "tile" layout (`fq4_utils.to_tile_layout`)
+  so each wave reads one sequential DRAM stream.
+- The activation quantiser is a separate 1024-thread-per-token kernel in front of
+  the GEMM. Its *latency* is what matters at decode: the first version used 128
+  threads and cost 7-31 us per call (5 ms per token over 261 calls); the 32-wave
+  version took the linear-only time at TP=2 from 17.1 to 12.3 ms per token.
+- `fq4_gemm_splitk_kernel` (waves of a workgroup share a row tile and split K)
+  exists but did not help once the quantiser was fixed; it is off by default
+  (`R9700_FQ4_TARGET_WAVES`, `R9700_FQ4_SPLIT`).
+
+```python
+torch.ops.r9700_int4.fq4_linear(x, w_tiles, so_tiles, out, N, K, xblocks)   # x [M,K] bf16/f16/f32
+torch.ops.r9700_int4.fq4_supports(M, N, K)                                  # N%16==0, K%256==0
+```
+
+Per-rank shapes of Muse Glimmer 1.5 30B at TP=2, one R9700, M=1 (`bench_fq4.py --tp 2`):
+
+| layer | N x K | us | GB/s |
+|---|---|---|---|
+| qkv_proj | 2304 x 6656 | 14.5 | 545 |
+| attn_gate | 2048 x 6656 | 13.5 | 521 |
+| o_proj | 6656 x 2048 | 12.4 | 568 |
+| gate_up | 19968 x 6656 | 119 | 575 |
+| down_proj | 6656 x 9984 | 66 | 516 |
+| lm_head | 101024 x 6656 | 560 | 619 |
+
+12.3 ms of linear time per token (6.83 GB read per GPU), 96% of the 580 GB/s roofline.
+
+End to end in vLLM (`/opt/ai/vllm-merge/start_muse_glimmer.sh`, TP=2, compiled,
+`bench_vllm.py`, tok/s):
+
+| config | 1 stream | 4 streams | 8 streams |
+|---|---|---|---|
+| INT4 target only (`DRAFT_TOKENS=0`) | 55.4 | 212 | 402 |
+| + DFlash-2 drafter, dequantized W4A16 | 107.7 | 229 | 270 |
+| + DFlash-2 drafter on the integer kernel (default) | 122.0 | 239 | 270 |
+
+The drafter is W4A16; `ESDMAX_FQ4_W4A16_ON_INT8=1` (set by the launcher) feeds it
+INT8 activations too so it also runs on this kernel. Acceptance was unchanged
+(mean accepted length 2.7-3.4 either way) and drafts are verified by the target.
+With 8 concurrent streams the 16-token verification makes the drafter a net loss:
+use `DRAFT_TOKENS=0` for throughput.
+
+Tests: `test_fq4.py` (121 cases against a float64 reference, all M tails, three
+dtypes; also run with `R9700_FQ4_SPLIT=2/4/8`). The GPU divide is not correctly
+rounded, so test activations are nudged off exact rounding ties.
+
+## MoE (fused FP8 experts)
+
+`torch.ops.r9700_moe.moe_fp8_decode(aq, a_scale, w13, w13_scale, w2, w2_scale, topk_ids, topk_weights, out)`
+
+For decode-sized batches every (token, top-k slot) pair picks a different expert,
+so the MoE block is a set of independent matrix-vector products whose cost is the
+DRAM stream of the selected expert weights. Two launches replace the generic
+quantise / align / GEMM / activation / quantise / GEMM / sum sequence:
+
+1. `gemm1`: per (pair, row tiles of `W13[e]`), split-K over 4 waves -> `h` (f32 scratch);
+2. `gemm2`: per (token, row tiles of `W2[e]`), one wave per top-k slot. Each wave
+   derives `silu(h[:I]) * h[I:]` and its per-128-group FP8 codes in registers,
+   runs the GEMV, and the waves reduce over top-k with the router weights.
+
+Inputs are what vLLM's FP8 MoE path already has (pre-quantised activations with
+per-token 1x128 scales, row-major expert weights with 128x128 block scales), so
+no load-time repack. The FP8 WMMA runs with one live activation row.
+
+Qwen4-35B-A3B-FP8 per-rank shapes at TP=2 (E=256, top-8, I=256, H=2048),
+`bench_moe_fp8.py`: 21 us per layer at M=1 (0.85 ms for 40 layers), 93 us at M=4,
+168 us at M=8, >= 92% of the roofline. The workgroup granularity matters: with
+one row tile per workgroup, M=4..16 dropped to 55-70%; the launcher now aims at
+~128 workgroups (`R9700_MOE_TARGET_WGS`, `R9700_MOE_TPW1/2`).
+
+vLLM side: `EsdmaxFp8Experts` (subclass of `TritonExperts`, registered through
+`RocmPlatform.get_moe_backends()` as `esdmax_fp8`) uses the kernel for
+M <= `ESDMAX_MOE_MAX_TOKENS` (32) and falls back to the grouped Triton path above.
+
+End to end (`/opt/ai/vllm-merge/start_qwen4.sh`, TP=2, compiled, tok/s):
+
+| config | 1 stream | 4 streams | 8 streams |
+|---|---|---|---|
+| Triton experts, no MTP | 83.3 | 180 | 424 |
+| ESDMAX experts, no MTP | 88.7 | 262 | 392 |
+| Triton experts, MTP 3 | 149.4 | 445 | 694 |
+| ESDMAX experts, MTP 3 (default) | 153.1 | 453 | 686 |
+| ESDMAX experts, DFlash-2 drafter (7 tokens, `hc_mean`) | 136.8 | 331 | 385 |
+
+The gain is small because the experts were never the bottleneck here: all
+attention / GDN / lm_head weights of this checkpoint are BF16 (2.8 GB read per
+GPU per pass) and torch's BF16 `F.linear` on ROCm 10.2 already runs at the
+bandwidth roofline (lm_head/2: 816 us = 620 GB/s). With MTP the 248320 x 2048
+BF16 lm_head is read four times per step (~3.3 ms of a ~19.6 ms step) — the
+next thing worth attacking (an FP8/INT4 lm_head for the draft head only).
+
+Tests: `test_moe_fp8.py` (37 cases against a torch reference of the generic path).

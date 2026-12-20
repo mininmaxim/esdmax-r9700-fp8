@@ -107,7 +107,10 @@ def _rel_rms(got: torch.Tensor, ref: torch.Tensor) -> float:
 def test_python_predicates_match_cpp():
     """esdmax.py reimplements supports_*() in Python because Dynamo cannot trace a
     torch op with a bool return. Guard against the two copies drifting apart."""
-    from vllm.model_executor.kernels.linear.scaled_mm import esdmax
+    try:  # upstream vLLM >= 0.36 moved scaled_mm/ to fp8/
+        from vllm.model_executor.kernels.linear.fp8 import esdmax
+    except ImportError:
+        from vllm.model_executor.kernels.linear.scaled_mm import esdmax
 
     ops = torch.ops.r9700_fp8
     pairs = [

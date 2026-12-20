@@ -71,6 +71,19 @@ extern "C" void r9700_flat_gdn_decode_launcher(
     int64_t z_stride0, int64_t z_stride1, int64_t core_stride0,
     int64_t core_stride1, hipStream_t stream);
 
+extern "C" bool r9700_moe_fp8_supports(int64_t M, int64_t topk, int64_t I, int64_t H);
+extern "C" void r9700_moe_fp8_decode_launcher(
+    const void *Aq, const float *As, const void *W13, const float *S13,
+    const void *W2, const float *S2, const void *ids, int ids64,
+    const void *wts, int w_dtype, void *Out, int out_dtype, float *Hbuf,
+    int M, int topk, int E, int I, int H, hipStream_t stream);
+extern "C" bool r9700_fq4_supports(int64_t M, int64_t N, int64_t K);
+extern "C" void r9700_fq4_linear_launcher(const void *X, int x_dtype, int M, int K,
+                                          const void *W, const void *SO, int N,
+                                          void *C, int C_dtype,
+                                          void *Alo, void *Ahi, float *S, float *xs,
+                                          int xblocks, hipStream_t stream);
+
 static void check_fp8_input(const torch::Tensor &x, const char *name) {
     TORCH_CHECK(x.is_cuda(), name, " must be a HIP/CUDA tensor");
     TORCH_CHECK(x.is_contiguous(), name, " must be contiguous");
@@ -487,6 +500,132 @@ TORCH_LIBRARY(r9700_gdn, m) {
 
 TORCH_LIBRARY_IMPL(r9700_gdn, CUDA, m) {
     m.impl("flat_gdn_decode", &flat_gdn_decode);
+}
+
+// ---------------------------------------------------------------------------
+// fractional_q4 (Muse Glimmer 1.5 INT4) W4A8 linear. See int4_gemm_kernel.hip.
+// ---------------------------------------------------------------------------
+bool fq4_supports(int64_t M, int64_t N, int64_t K) {
+    return r9700_fq4_supports(M, N, K);
+}
+
+// x [M,K] f32/bf16/f16; w: tile-layout packed codes (N*K/2 bytes, any dtype);
+// so: tile-layout fp16 [N/16, K/256, 2, 16] (scale, offset); out [M,N].
+void fq4_linear(torch::Tensor x, torch::Tensor w, torch::Tensor so,
+                torch::Tensor out, int64_t N, int64_t K, int64_t xblocks) {
+    TORCH_CHECK(x.is_cuda() && w.is_cuda() && so.is_cuda() && out.is_cuda(),
+                "fq4_linear: all tensors must be HIP/CUDA tensors");
+    TORCH_CHECK(x.dim() == 2 && x.size(1) == K, "fq4_linear: x must be [M,K]");
+    TORCH_CHECK(x.is_contiguous() && w.is_contiguous() && so.is_contiguous() &&
+                out.is_contiguous(), "fq4_linear: tensors must be contiguous");
+    const int64_t M = x.size(0);
+    TORCH_CHECK(r9700_fq4_supports(M, N, K),
+                "fq4_linear: unsupported shape M=", M, " N=", N, " K=", K);
+    TORCH_CHECK(M <= INT32_MAX && N <= INT32_MAX && K <= INT32_MAX,
+                "fq4_linear: dimensions exceed int32 range");
+    TORCH_CHECK(static_cast<int64_t>(w.nbytes()) == N * (K / 2),
+                "fq4_linear: w must hold N*K/2 bytes");
+    TORCH_CHECK(so.scalar_type() == torch::kFloat16 &&
+                so.numel() == (N / 16) * (K / 256) * 32,
+                "fq4_linear: so must be float16 with N/16 * K/256 * 32 elements");
+    TORCH_CHECK(out.dim() == 2 && out.size(0) == M && out.size(1) == N,
+                "fq4_linear: out must be [M,N]");
+    int x_dtype;
+    if (x.scalar_type() == torch::kFloat32) x_dtype = 0;
+    else if (x.scalar_type() == torch::kBFloat16) x_dtype = 1;
+    else if (x.scalar_type() == torch::kFloat16) x_dtype = 2;
+    else TORCH_CHECK(false, "fq4_linear: x must be float32, bfloat16 or float16");
+    const int64_t Mpad = (M + 15) & ~static_cast<int64_t>(15);
+    // Scratch comes from the torch caching allocator: cheap and capture-safe.
+    auto opt8 = x.options().dtype(torch::kUInt8);
+    auto planes = torch::empty({2, Mpad * (K / 2)}, opt8);
+    auto sums = torch::empty({Mpad * (K / 256) + Mpad}, x.options().dtype(torch::kFloat32));
+    auto stream = at::hip::getCurrentHIPStream().stream();
+    uint8_t *pl = planes.data_ptr<uint8_t>();
+    float *sp = sums.data_ptr<float>();
+    r9700_fq4_linear_launcher(x.data_ptr(), x_dtype, static_cast<int>(M),
+                              static_cast<int>(K), w.data_ptr(), so.data_ptr(),
+                              static_cast<int>(N), out.data_ptr(),
+                              output_dtype_id(out), pl, pl + Mpad * (K / 2), sp,
+                              sp + Mpad * (K / 256), static_cast<int>(xblocks),
+                              stream);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+// Fused FP8 MoE experts for decode-sized batches (see moe_fp8_kernel.hip).
+// aq [M,H] fp8, a_scale [M,H/128] f32, w13 [E,2I,H] fp8, w13_scale
+// [E,2I/128,H/128] f32, w2 [E,H,I] fp8, w2_scale [E,H/128,I/128] f32,
+// topk_ids [M,topk] i32/i64, topk_weights [M,topk] f32/bf16, out [M,H].
+void moe_fp8_decode(torch::Tensor aq, torch::Tensor a_scale, torch::Tensor w13,
+                    torch::Tensor w13_scale, torch::Tensor w2, torch::Tensor w2_scale,
+                    torch::Tensor topk_ids, torch::Tensor topk_weights,
+                    torch::Tensor out) {
+    for (const auto *t : {&aq, &a_scale, &w13, &w13_scale, &w2, &w2_scale, &topk_ids,
+                          &topk_weights, &out}) {
+        TORCH_CHECK(t->is_cuda() && t->is_contiguous(),
+                    "moe_fp8_decode: tensors must be contiguous HIP/CUDA tensors");
+    }
+    TORCH_CHECK(aq.dim() == 2 && w13.dim() == 3 && w2.dim() == 3 && topk_ids.dim() == 2,
+                "moe_fp8_decode: bad tensor ranks");
+    const int64_t M = aq.size(0), H = aq.size(1);
+    const int64_t E = w13.size(0), I = w2.size(2), topk = topk_ids.size(1);
+    TORCH_CHECK(r9700_moe_fp8_supports(M, topk, I, H),
+                "moe_fp8_decode: unsupported shape M=", M, " topk=", topk, " I=", I, " H=", H);
+    TORCH_CHECK(aq.element_size() == 1 && w13.element_size() == 1 && w2.element_size() == 1,
+                "moe_fp8_decode: aq, w13 and w2 must be FP8");
+    TORCH_CHECK(w13.size(1) == 2 * I && w13.size(2) == H && w2.size(0) == E && w2.size(1) == H,
+                "moe_fp8_decode: weight shapes must be [E,2I,H] and [E,H,I]");
+    TORCH_CHECK(a_scale.scalar_type() == torch::kFloat32 && a_scale.numel() == M * (H / 128),
+                "moe_fp8_decode: a_scale must be float32 [M,H/128]");
+    TORCH_CHECK(w13_scale.scalar_type() == torch::kFloat32 &&
+                w13_scale.numel() == E * (2 * I / 128) * (H / 128),
+                "moe_fp8_decode: w13_scale must be float32 [E,2I/128,H/128]");
+    TORCH_CHECK(w2_scale.scalar_type() == torch::kFloat32 &&
+                w2_scale.numel() == E * (H / 128) * (I / 128),
+                "moe_fp8_decode: w2_scale must be float32 [E,H/128,I/128]");
+    TORCH_CHECK(topk_ids.size(0) == M && topk_weights.numel() == M * topk,
+                "moe_fp8_decode: topk tensors must be [M,topk]");
+    TORCH_CHECK(out.dim() == 2 && out.size(0) == M && out.size(1) == H,
+                "moe_fp8_decode: out must be [M,H]");
+    int ids64;
+    if (topk_ids.scalar_type() == torch::kInt64) ids64 = 1;
+    else if (topk_ids.scalar_type() == torch::kInt32) ids64 = 0;
+    else TORCH_CHECK(false, "moe_fp8_decode: topk_ids must be int32 or int64");
+    int w_dtype;
+    if (topk_weights.scalar_type() == torch::kFloat32) w_dtype = 0;
+    else if (topk_weights.scalar_type() == torch::kBFloat16) w_dtype = 1;
+    else TORCH_CHECK(false, "moe_fp8_decode: topk_weights must be float32 or bfloat16");
+    auto hbuf = torch::empty({M * topk * 2 * I}, aq.options().dtype(torch::kFloat32));
+    auto stream = at::hip::getCurrentHIPStream().stream();
+    r9700_moe_fp8_decode_launcher(
+        aq.data_ptr(), a_scale.data_ptr<float>(), w13.data_ptr(),
+        w13_scale.data_ptr<float>(), w2.data_ptr(), w2_scale.data_ptr<float>(),
+        topk_ids.data_ptr(), ids64, topk_weights.data_ptr(), w_dtype, out.data_ptr(),
+        output_dtype_id(out), hbuf.data_ptr<float>(), static_cast<int>(M),
+        static_cast<int>(topk), static_cast<int>(E), static_cast<int>(I),
+        static_cast<int>(H), stream);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+TORCH_LIBRARY(r9700_moe, m) {
+    m.def("moe_fp8_decode(Tensor aq, Tensor a_scale, Tensor w13, Tensor w13_scale, Tensor w2, Tensor w2_scale, Tensor topk_ids, Tensor topk_weights, Tensor(a!) out) -> ()");
+}
+
+TORCH_LIBRARY_IMPL(r9700_moe, CUDA, m) {
+    m.impl("moe_fp8_decode", &moe_fp8_decode);
+}
+
+TORCH_LIBRARY(r9700_int4, m) {
+    m.def("fq4_linear(Tensor x, Tensor w, Tensor so, Tensor(a!) out, int N, int K, int xblocks) -> ()");
+    m.def("fq4_supports(int M, int N, int K) -> bool");
+}
+
+TORCH_LIBRARY_IMPL(r9700_int4, CUDA, m) {
+    m.impl("fq4_linear", &fq4_linear);
+}
+
+TORCH_LIBRARY_IMPL(r9700_int4, CompositeExplicitAutograd, m) {
+    m.impl("fq4_supports", &fq4_supports);
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {}
