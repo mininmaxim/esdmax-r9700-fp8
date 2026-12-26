@@ -290,9 +290,13 @@ accuracy loss). INT8 activations cost about 0.01 nats on top of the 4-bit
 weights. TP=2 is slightly closer to BF16 than TP=1 because each rank scales its
 own half of a row-parallel input.
 
-Tests: `test_fq4.py` (121 cases against a float64 reference, all M tails, three
-dtypes; also run with `R9700_FQ4_SPLIT=2/4/8`). The GPU divide is not correctly
-rounded, so test activations are nudged off exact rounding ties.
+Tests: `test_fq4.py` (129 cases against a float64 reference, all M tails, three
+dtypes; also run with `R9700_FQ4_SPLIT=2/4/8`). Since 2026-12-22 the quantiser
+refines its quotient with one residual step (`fq4_code`): the bare GPU divide
+rounded exact .5 ties the wrong way for ~1.7 codes per million. Codes are now
+identical to the recipe, and on all 417 linear layers of the checkpoint the worst
+error against float64 is 2e-6 of the output RMS (0.19 before, from single flipped
+codes next to large activations). Speed is unchanged.
 
 ## MoE (fused FP8 experts)
 

@@ -64,6 +64,15 @@ __device__ __forceinline__ float fq4_round_to_fp16(float v) {
     return __uint_as_float(b);
 }
 
+// INT8 code of x: rtne(x / scale) clamped to +-127. The hardware divide is up to
+// an ulp off, which sends an exact .5 quotient (they do occur: bf16 / fp16 has few
+// mantissa bits) to the wrong neighbour. One residual step makes it exact.
+__device__ __forceinline__ int fq4_code(float x, float scale) {
+    float q = x / scale;
+    q += __builtin_fmaf(-q, scale, x) / scale;
+    return static_cast<int>(fminf(fmaxf(rintf(q), -127.0f), 127.0f));
+}
+
 __device__ __forceinline__ void fq4_store(void *C, int dtype, int64_t idx, float v) {
     if (dtype == 0) {
         reinterpret_cast<float *>(C)[idx] = v;
@@ -129,8 +138,8 @@ void fq4_quant_act_kernel(const void *__restrict__ X, int x_dtype, int M, int K,
             const int j = g * (FQ4_GROUP / 2) + it * 32 + lane;   // byte (code pair) index
             float x0 = fq4_load_x(X, x_dtype, xrow + 2 * j);
             float x1 = fq4_load_x(X, x_dtype, xrow + 2 * j + 1);
-            int q0 = static_cast<int>(fminf(fmaxf(rintf(x0 / scale), -127.0f), 127.0f));
-            int q1 = static_cast<int>(fminf(fmaxf(rintf(x1 / scale), -127.0f), 127.0f));
+            int q0 = fq4_code(x0, scale);
+            int q1 = fq4_code(x1, scale);
             int64_t a = fq4_plane_addr(m, j, chunks);
             Alo[a] = static_cast<uint8_t>((q0 & 15) | ((q1 & 15) << 4));
             Ahi[a] = static_cast<uint8_t>(((q0 >> 4) & 15) | (((q1 >> 4) & 15) << 4));

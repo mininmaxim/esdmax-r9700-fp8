@@ -53,3 +53,22 @@ def test_fq4_output_dtypes_and_xblocks():
             torch.ops.r9700_int4.fq4_linear(x, w, so, out, N, K, xb)
             rel = ((out.double() - ref).abs().max() / ref.abs().max()).item()
             assert rel < tol, (dt, xb, rel)
+
+@pytest.mark.parametrize("seed", range(8))
+def test_fq4_activation_codes_exact_on_ties(seed):
+    """Row n of the weight picks activation n, so the output is the INT8 code
+    itself. Exact .5 quotients (a few per million bf16 values) must round to even
+    like the trained recipe; the reference divides in float64."""
+    N = K = 2048; M = 1024
+    i = torch.arange(N, device=DEV)
+    packed = torch.zeros(N, K // 2, dtype=torch.uint8, device=DEV)
+    packed[i, i // 2] = torch.where(i % 2 == 0, 1, 16).to(torch.uint8)
+    scale = torch.ones(N, K // U.GROUP, dtype=torch.float16, device=DEV)
+    w, so = U.to_tile_layout(packed, scale, torch.zeros_like(scale))
+    torch.manual_seed(seed)
+    x = (torch.randn(M, K, device=DEV) * torch.rand(M, 1, device=DEV) * 30).to(torch.bfloat16)
+    out = torch.empty(M, N, device=DEV, dtype=torch.float32)
+    torch.ops.r9700_int4.fq4_linear(x, w, so, out, N, K, 0)
+    xs = torch.clamp(x.float().abs().amax(-1, keepdim=True) / 127.0, min=2.0 ** -24).to(torch.float16).double()
+    codes = torch.round(x.double() / xs).clamp(-127, 127)
+    assert torch.equal(torch.round(out.double() / xs), codes)
