@@ -332,6 +332,8 @@ void block_scaled_quant_gemm_fp8(torch::Tensor A,
     TORCH_CHECK(A.dim() == 2 && A.size(0) == M && A.size(1) == K,
                 "A must have shape [M,K]");
     TORCH_CHECK(A.is_contiguous(), "A must be contiguous");
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(A.data_ptr()) % 8 == 0,
+                "A must be 8-byte aligned");
     int A_dtype = input_dtype_id(A);
     check_b_row_major_padded(B, N, K, B_stride0, B_stride1);
     check_scale_input(B_scales, "B_scales");

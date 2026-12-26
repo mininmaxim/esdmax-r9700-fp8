@@ -114,6 +114,29 @@ N=17408 moved efficiency by <1% (46.5% -> 50.3%). Capping `grid.x` and having
 each workgroup walk several N tiles sequentially took it 47% -> 72%.
 21.2 -> 26.5 tok/s.
 
+**17<=M<=32 (2026-12-26).** Steps with 17-32 tokens (3-5 streams of Muse with
+DFlash-2, 5-8 streams of Qwen with MTP) used to take a separate kernel with none
+of the above and cost more than M=64. They now run the same pipeline with two
+16-token tiles per pass over B; output is bit-identical to two M<=16 calls.
+Cold-DRAM us per call, before -> after:
+
+| W(N,K) | M=16 | M=17 | M=32 |
+| --- | --- | --- | --- |
+| (19968, 6656) Muse `gate_up` | 288 | 568 -> 325 | 638 -> 384 |
+| (6656, 9984) Muse `down` | 148 | 384 -> 172 | 448 -> 200 |
+| (17408, 5120) Qwen `gate_up` | 209 | 485 -> 235 | 519 -> 282 |
+| (5120, 8704) Qwen `down` | 103 | 330 -> 111 | 375 -> 131 |
+
+**8-byte activation loads (2026-12-26).** Every workgroup scans and quantizes its
+own copy of A. Reading four bf16 per load (instead of one), eight K-groups ahead
+in the scale scan, recovers about half of that cost with bit-identical output.
+Sum over the five Muse shapes, us: M=6 495 -> 475, M=18 601 -> 547, M=30 697 -> 613.
+A separate quantizer launch was ruled out: its ~26 us per layer (vLLM's) exceeds
+the whole remaining overhead at M<=16. Fewer K splits (4 instead of 8) are slower.
+
+The old kernel remains for `N % 128 != 0`, where 128-row tiles would read past
+the end of B (previously they did, for M<=16).
+
 Roofline efficiency per shape, cold-DRAM, at the shipped **per-shape** cap, with
 the old constant `XBLOCKS=32` and the intermediate constant `=10` for comparison.
 All five decode shapes, weighted by invocations per token:
@@ -154,7 +177,7 @@ grid.
 
 ## Tuning
 
-- Per-shape cap (the `xblocks` op argument) — cap on `grid.x` for the M<=16 kernel.
+- Per-shape cap (the `xblocks` op argument) — cap on `grid.x` for the fused M<=32 kernels.
   Each workgroup walks `ceil(ntiles_n / cap)` N tiles. Fewer distinct `blockIdx.x`
   means fewer concurrent DRAM row-streams; split-K refills the machine. In vLLM the
   cap comes per-shape from the `_ESDMAX_XBLOCKS` table in `esdmax.py` (see above).

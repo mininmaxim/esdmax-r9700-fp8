@@ -159,6 +159,39 @@ def test_fused_quant_gemm_matches_reference(M, N, K):
     )
 
 
+@pytest.mark.parametrize("N,K", [*SHAPES, (256, 384), (1280, 576), (1280, 16384)],
+                         ids=lambda v: str(v))
+@pytest.mark.parametrize("M", [17, 24, 32])
+def test_fused_two_token_tiles_match_one(M, N, K):
+    """17<=M<=32 shares the M<=16 pipeline, so it must equal two M<=16 calls."""
+    op = torch.ops.r9700_fp8.block_scaled_quant_gemm_fp8
+    a = torch.randn(M, K, device="cuda", dtype=torch.bfloat16)
+    b = (torch.randn(N, K, device="cuda", dtype=torch.float32) / 8).to(FP8_DTYPE)
+    bs = torch.rand(N // BLOCK, -(-K // BLOCK), device="cuda") + 0.5
+
+    def run(x):
+        out = torch.empty(x.shape[0], N, device="cuda", dtype=torch.float32)
+        op(x, b, bs, out, x.shape[0], N, K, 1, BLOCK, BLOCK, BLOCK, K, 1)
+        return out
+
+    assert torch.equal(run(a), torch.cat([run(a[:16]), run(a[16:])]))
+
+
+@pytest.mark.parametrize("M", [8, 16, 24])
+def test_fused_partial_last_n_tile(M):
+    """N % 128 == 64 must not take the kernels that read whole 128-row tiles."""
+    N, K = 5184, 3072
+    a = torch.randn(M, K, device="cuda", dtype=torch.bfloat16)
+    b = (torch.randn(N, K, device="cuda", dtype=torch.float32) / 8).to(FP8_DTYPE)
+    bs = torch.rand(N // BLOCK + 1, K // BLOCK, device="cuda") + 0.5
+    out = torch.empty(M, N, device="cuda", dtype=torch.bfloat16)
+    torch.ops.r9700_fp8.block_scaled_quant_gemm_fp8(
+        a, b, bs, out, M, N, K, 1, BLOCK, BLOCK, BLOCK, K, 1
+    )
+    scale = bs.repeat_interleave(BLOCK, 0)[:N].repeat_interleave(BLOCK, 1)
+    assert _rel_rms(out.float(), a.float() @ (b.float() * scale).t()) < REL_RMS_CAP
+
+
 @pytest.mark.parametrize("N,K", SHAPES, ids=lambda v: str(v))
 @pytest.mark.parametrize("M", DECODE_M)
 def test_fused_not_slower_than_split(M, N, K):
